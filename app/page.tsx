@@ -1,0 +1,348 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import { Bot, Send } from 'lucide-react';
+
+/** チャットの1件分のやりとり */
+type ChatMessage = {
+  /** bot または user。エラー文は bot 吹き出しの代わりに赤い文として出す */
+  role: 'bot' | 'user';
+  /** 表示する本文（bot は Markdown として表示する） */
+  content: string;
+  /** true のときは、まだ答えが途中（「・・・」のアニメーションを出す） */
+  streaming?: boolean;
+  /** true のときは、赤い文（エラー）として出す */
+  isError?: boolean;
+};
+
+/** 通信エラーのときに画面に出す文 */
+const NETWORK_ERROR_TEXT =
+  '送れませんでした（通信エラー）→ 電波の良い所でもう一度送ってください';
+
+/** 開いた直後にボットが出すあいさつ */
+const GREETING =
+  'こんにちは！ごみの分け方をお答えします。捨てたい物の名前を入れてください（ひらがなでもOK）。';
+
+export default function Home() {
+  /** 会話の履歴 */
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    { role: 'bot', content: GREETING },
+  ]);
+  /** 入力欄の中身 */
+  const [input, setInput] = useState('');
+  /** 答えを待っている間は true（送信ボタンを押せなくする） */
+  const [sending, setSending] = useState(false);
+  /** お試しモードの帯を出すかどうか */
+  const [trialMode, setTrialMode] = useState(false);
+  /** 会話をつなぐためのID（読み直すと null に戻る＝新しい会話になる） */
+  const conversationIdRef = useRef<string | null>(null);
+  /** 一番下へ自動でスクロールするための目印 */
+  const scrollBottomRef = useRef<HTMLDivElement | null>(null);
+
+  // 前後の空白を取った入力
+  const trimmed = input.trim();
+  // 空でも空白だけでも、200文字を超えても送れない
+  const canSend =
+    !sending && trimmed.length >= 1 && trimmed.length <= 200;
+
+  // 新しい吹き出しが見えるように、常に一番下までスクロールする
+  useEffect(() => {
+    scrollBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  /**
+   * チャットを送信する。エラーのときは質問を入力欄に戻す。
+   */
+  const sendMessage = async () => {
+    if (!canSend) return;
+
+    const query = trimmed;
+    setInput('');
+    setSending(true);
+
+    // 自分の吹き出しと、 bot の「待ち状態」の吹き出しを追加する
+    setMessages((prev) => [
+      ...prev,
+      { role: 'user', content: query },
+      { role: 'bot', content: '', streaming: true },
+    ]);
+
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query,
+          conversation_id: conversationIdRef.current,
+        }),
+      });
+
+      // 200 以外は、画面に出す文を取り出してエラー表示にする
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(
+          data && typeof data.message === 'string'
+            ? data.message
+            : NETWORK_ERROR_TEXT
+        );
+      }
+
+      // 最初の返事のヘッダーで、お試しモードかどうかを調べる
+      if (response.headers.get('x-chat-mode') === 'trial') {
+        setTrialMode(true);
+      }
+
+      // SSE（1行ずつ "data: {JSON}" が届く形）を読む
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error(NETWORK_ERROR_TEXT);
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        // 空行で区切られた1件分ずつに分けて処理する
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() ?? '';
+
+        for (const part of parts) {
+          // "data: " で始まる行だけを取り出す
+          const line = part
+            .split('\n')
+            .find((l) => l.startsWith('data: '));
+          if (!line) continue;
+
+          const data = JSON.parse(line.slice(6)) as {
+            event: string;
+            answer?: string;
+            conversation_id?: string;
+            message?: string;
+          };
+
+          if (data.event === 'message') {
+            // 届いた文字を吹き出しに足していく。会話IDも覚える
+            if (data.conversation_id) {
+              conversationIdRef.current = data.conversation_id;
+            }
+            setMessages((prev) => {
+              const next = [...prev];
+              const last = next[next.length - 1];
+              if (last && last.role === 'bot' && last.streaming) {
+                next[next.length - 1] = {
+                  ...last,
+                  content: last.content + (data.answer ?? ''),
+                };
+              }
+              return next;
+            });
+          } else if (data.event === 'message_end') {
+            // 完了：待ち状態を解除して、吹き出しを確定させる
+            setMessages((prev) => {
+              const next = [...prev];
+              const last = next[next.length - 1];
+              if (last && last.role === 'bot' && last.streaming) {
+                next[next.length - 1] = { ...last, streaming: false };
+              }
+              return next;
+            });
+          } else if (data.event === 'error') {
+            // エラーは bot 吹き出しの代わりに赤い文で出す
+            setMessages((prev) => {
+              const next = [...prev];
+              const last = next[next.length - 1];
+              if (last && last.role === 'bot' && last.streaming) {
+                next[next.length - 1] = {
+                  role: 'bot',
+                  content: data.message ?? NETWORK_ERROR_TEXT,
+                  isError: true,
+                };
+              }
+              return next;
+            });
+          }
+        }
+      }
+
+      // 最後まで読んでも待ち状態が残っている場合は、ここで解除する
+      setMessages((prev) => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        if (last && last.role === 'bot' && last.streaming) {
+          next[next.length - 1] = { ...last, streaming: false };
+        }
+        return next;
+      });
+    } catch (error) {
+      // 失敗：待ち状態の吹き出しを、赤い文（エラー）に置き換える
+      const text =
+        error instanceof Error && error.message
+          ? error.message
+          : NETWORK_ERROR_TEXT;
+      setMessages((prev) => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        if (last && last.role === 'bot' && last.streaming) {
+          next[next.length - 1] = {
+            role: 'bot',
+            content: text,
+            isError: true,
+          };
+        }
+        return next;
+      });
+      // 送った質問を入力欄に戻す
+      setInput(query);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  /**
+   * PC では Enter で送信・Shift+Enter で改行。
+   * スマホのキーボードの改行キー（Enter として届く）でも送信する。
+   */
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      sendMessage();
+    }
+  };
+
+  return (
+    <div className="flex h-dvh flex-col bg-gray-100">
+      {/* 上に固定のヘッダー */}
+      <header className="shrink-0 border-b bg-white px-4 py-3 shadow-sm">
+        <h1 className="flex items-center gap-2 text-lg font-bold">
+          <Bot className="size-5 text-emerald-600" aria-hidden />
+          ゴミ分別ボット
+        </h1>
+        {/* お試しモードの帯（API の返事の mode が trial のときだけ出す） */}
+        {trialMode && (
+          <p className="mt-2 rounded-full bg-emerald-50 px-3 py-1 text-xs text-emerald-700">
+            お試しモード（決まった答えを返します）
+          </p>
+        )}
+      </header>
+
+      {/* 会話の部分。ここだけスクロールする */}
+      <main className="flex-1 overflow-y-auto px-4 py-4">
+        <div className="mx-auto flex max-w-md flex-col gap-3">
+          {messages.map((msg, i) =>
+            msg.role === 'bot' ? (
+              <BotMessage key={i} message={msg} />
+            ) : (
+              <UserMessage key={i} message={msg} />
+            )
+          )}
+          {/* 一番下へ自動でスクロールするための目印 */}
+          <div ref={scrollBottomRef} />
+        </div>
+      </main>
+
+      {/* 下に固定の入力欄 */}
+      <footer className="shrink-0 border-t bg-white px-3 py-2">
+        <div className="mx-auto flex max-w-md items-end gap-2">
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="品目名を入力（例：スプレー缶）"
+            rows={1}
+            maxLength={300}
+            inputMode="text"
+            className="min-h-11 flex-1 resize-none rounded-xl border border-gray-300 px-3 py-2.5 text-base leading-6 outline-none placeholder:text-gray-400 focus:border-emerald-500"
+          />
+          <button
+            type="button"
+            onClick={sendMessage}
+            disabled={!canSend}
+            aria-label="送信"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white transition disabled:cursor-not-allowed disabled:bg-gray-300 hover:not-disabled:bg-emerald-700 active:not-disabled:scale-95"
+          >
+            <Send className="size-5" aria-hidden />
+          </button>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+/**
+ * ボットの吹き出し（左側・白い吹き出し・ロボットのアイコン）。
+ * 答えは Markdown として表示する（HTML は表示しない）。
+ * 答えを待っている間は「・・・」が動くアニメーションを出す。
+ */
+function BotMessage({ message }: { message: ChatMessage }) {
+  if (message.isError) {
+    return (
+      <div className="flex items-start gap-2">
+        <BotAvatar />
+        <p className="mt-1 rounded-xl bg-white px-3 py-2 text-sm text-red-600 shadow-sm">
+          {message.content}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-start gap-2">
+      <BotAvatar />
+      <div className="max-w-[80%] rounded-2xl rounded-tl-sm bg-white px-4 py-2.5 text-sm leading-6 shadow-sm [&_ul]:list-disc [&_ul]:pl-5 [&_strong]:font-bold">
+        {message.streaming && message.content === '' ? (
+          <TypingDots />
+        ) : (
+          <ReactMarkdown
+            /* HTML は表示しない（react-markdown の標準の安全な動作を使う） */
+            disallowedElements={['script', 'style']}
+            components={{
+              /* 余計なHTML属性を付けないようにする */
+              a: ({ node, ...props }) => <a {...props} rel="noopener noreferrer" />,
+            }}
+          >
+            {message.content}
+          </ReactMarkdown>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 自分の吹き出し（右側・緑）。
+ */
+function UserMessage({ message }: { message: ChatMessage }) {
+  return (
+    <div className="flex justify-end">
+      <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-tr-sm bg-emerald-600 px-4 py-2.5 text-sm leading-6 text-white shadow-sm">
+        {message.content}
+      </div>
+    </div>
+  );
+}
+
+function BotAvatar() {
+  return (
+    <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-700 shadow-sm">
+      <Bot className="size-5" aria-hidden />
+    </div>
+  );
+}
+
+/** 「・・・」が動くアニメーション（答えの最初の文字が届くまで出す） */
+function TypingDots() {
+  return (
+    <span className="inline-flex gap-1" aria-label="入力中">
+      {[0, 1, 2].map((i) => (
+        <span
+          key={i}
+          className="size-2 animate-pulse rounded-full bg-gray-400"
+          style={{ animationDelay: `${i * 150}ms` }}
+        />
+      ))}
+    </span>
+  );
+}
