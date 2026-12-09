@@ -40,10 +40,14 @@ function encodeEvent(obj: unknown): Uint8Array {
   return new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`);
 }
 
-/** Dify の HTTP の番号から、画面に出す文を決める */
-function messageForStatus(status: number): string {
+/**
+ * Dify の HTTP の番号（とエラーの種類）から、画面に出す文を決める。
+ * Gemini が混み合っているときは、Dify は 400 の completion_request_error として知らせてくるので、
+ * これも「混み合っています」にする。
+ */
+function messageForStatus(status: number, code?: unknown): string {
   if (status === 401 || status === 403) return ERROR_TEXT.BAD_KEY;
-  if (status === 429 || status >= 500) return ERROR_TEXT.BUSY;
+  if (status === 429 || status >= 500 || code === 'completion_request_error') return ERROR_TEXT.BUSY;
   return ERROR_TEXT.OTHER;
 }
 
@@ -154,7 +158,7 @@ async function difyStream(
             `Dify の答えの途中でエラー: ${data.status} ${data.code} ${String(data.message).slice(0, 200)}`
           );
           const status = typeof data.status === 'number' ? data.status : 500;
-          out.enqueue(encodeEvent({ event: 'error', message: messageForStatus(status) }));
+          out.enqueue(encodeEvent({ event: 'error', message: messageForStatus(status, data.code) }));
           finished = true;
         }
         // workflow_started・node_finished など、ほかの知らせは使わないので飛ばす
