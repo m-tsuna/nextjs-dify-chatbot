@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Bot, Send } from 'lucide-react';
 import { INPUT_LIMITS, TYPING } from '@/lib/config';
-import { rehypeBoldText } from '@/lib/boldText';
+import { rehypeAnswerText } from '@/lib/answerText';
 
 /** チャットの1件分のやりとり */
 type ChatMessage = {
@@ -332,18 +332,21 @@ function BotMessage({ message }: { message: ChatMessage }) {
   return (
     <div className="flex items-start gap-2">
       <BotAvatar />
-      <div className="max-w-[80%] rounded-2xl rounded-tl-sm bg-white px-4 py-2.5 text-sm leading-6 shadow-sm [&_ul]:list-disc [&_ul]:pl-5 [&_strong]:font-bold">
+      {/* min-w-0 と overflow-wrap:anywhere で、長い URL も吹き出しの中で折り返す */}
+      <div className="min-w-0 max-w-[80%] rounded-2xl rounded-tl-sm bg-white px-4 py-2.5 text-sm leading-6 shadow-sm [overflow-wrap:anywhere] [&_a]:text-emerald-700 [&_a]:underline [&_strong]:font-bold [&_ul]:list-disc [&_ul]:pl-5">
         {message.streaming && message.content === '' ? (
           <TypingDots />
         ) : (
           <ReactMarkdown
             /* HTML は表示しない（react-markdown の標準の安全な動作を使う） */
             disallowedElements={['script', 'style']}
-            /* 【分別区分】と、日本語で崩れやすい **太字** を整える（lib/boldText.ts） */
-            rehypePlugins={[rehypeBoldText]}
+            /* 【分別区分】・日本語で崩れやすい **太字**・URL のリンクを整える（lib/answerText.ts） */
+            rehypePlugins={[rehypeAnswerText]}
             components={{
               /* 余計なHTML属性を付けないようにする */
-              a: ({ node, ...props }) => <a {...props} rel="noopener noreferrer" />,
+              a: ({ node, ...props }) => (
+                <a {...props} target="_blank" rel="noopener noreferrer" />
+              ),
             }}
           >
             {message.content}
