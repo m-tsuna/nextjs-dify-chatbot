@@ -14,7 +14,7 @@
  * Dify の鍵はこのファイル（サーバー側）でだけ使い、ブラウザには送らない。
  */
 
-import { DIFY, ENV_DIFY_API_KEY, ENV_DIFY_API_URL, TRIAL_ANSWER, TRIAL_STREAM } from './config';
+import { DIFY, ENV_DIFY_API_KEY, ENV_DIFY_CHAT_URL, TRIAL_ANSWER, TRIAL_STREAM } from './config';
 import { missingMessage } from './auth';
 
 /** 画面に出すエラーの文（何が起きたか → どうすればよいか）。鍵や URL は書かない */
@@ -74,9 +74,13 @@ export async function streamAnswer(
   return difyStream(query, difyConversationId, apiKey);
 }
 
-/** Gemini の混雑など、少し待って送り直せば通りそうなエラーか */
+/**
+ * Gemini の混雑など、少し待って送り直せば通りそうなエラーか。
+ * 429（回数の上限）・503（混雑）・completion_request_error（Gemini の混雑を Dify が 400 で知らせる）だけ。
+ * 502・504 などは、Dify が質問を受け付けたあとの可能性があり、送り直すと二重になるので送り直さない。
+ */
 function isRetryable(status: number, code?: unknown): boolean {
-  return status === 429 || status >= 500 || code === 'completion_request_error';
+  return status === 429 || status === 503 || code === 'completion_request_error';
 }
 
 /** 決めた時間だけ待つ */
@@ -104,8 +108,9 @@ async function openDify(
   const controller = new AbortController();
   const connectTimer = setTimeout(() => controller.abort(), DIFY.CONNECT_TIMEOUT_MS);
   try {
-    // 環境変数 DIFY_API_URL があればそちら（自分で立てた Dify や、手元のテスト用のにせの Dify）
-    const res = await fetch(process.env[ENV_DIFY_API_URL] || DIFY.CHAT_URL, {
+    // 環境変数 DIFY_CHAT_URL があればそちら（自分で立てた Dify や、手元のテスト用のにせの Dify）。
+    // この URL には Dify の鍵を付けて送るので、信用できる所だけを入れる
+    const res = await fetch(process.env[ENV_DIFY_CHAT_URL] || DIFY.CHAT_URL, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -176,8 +181,11 @@ async function pump(
     const event = data.event;
     if (event === 'message' || event === 'agent_message') {
       const answer = typeof data.answer === 'string' ? data.answer : '';
-      out.enqueue(encodeEvent({ event: 'message', answer, conversation_id: data.conversation_id }));
-      if (answer) onText();
+      // 文字が空の知らせは送らない（送り直したときに、使わなかった会話IDが画面に届かないように）
+      if (answer) {
+        out.enqueue(encodeEvent({ event: 'message', answer, conversation_id: data.conversation_id }));
+        onText();
+      }
     } else if (event === 'message_end') {
       // 出典（市の資料の中身）などは metadata に入っているが、画面には送らない
       out.enqueue(encodeEvent({ event: 'message_end', conversation_id: data.conversation_id }));
@@ -226,6 +234,9 @@ async function difyStream(
   apiKey: string
 ): Promise<ChatResult> {
   let retriesLeft: number = DIFY.RETRY_COUNT;
+  const startedAt = Date.now();
+  /** まだ送り直してよいか（回数が残っていて、時間にも余裕がある） */
+  const canRetry = () => retriesLeft > 0 && Date.now() - startedAt < DIFY.RETRY_DEADLINE_MS;
 
   // --- つなぐ（返事が始まる前のエラーは、ここで送り直すか決める）---
   let opened = await openDify(query, conversationId, apiKey);
@@ -234,7 +245,7 @@ async function difyStream(
     conversationId = null;
     opened = await openDify(query, null, apiKey);
   }
-  while (!opened.ok && isRetryable(opened.status, opened.code) && retriesLeft > 0) {
+  while (!opened.ok && isRetryable(opened.status, opened.code) && canRetry()) {
     retriesLeft--;
     console.error('混み合っているので、少し待って送り直します');
     await sleep(DIFY.RETRY_DELAY_MS);
@@ -248,9 +259,15 @@ async function difyStream(
   // いま読んでいる Dify との通信（送り直したら入れ替わる）
   let current = opened;
 
+  let cancelled = false; // ブラウザが途中で閉じられたら true
+
   const stream = new ReadableStream<Uint8Array>({
     async start(out) {
       let sentText = false; // 答えの文字を1つでもブラウザへ送ったか
+      /** ブラウザへ知らせを送る（閉じられたあとは送らない） */
+      const send = (obj: unknown) => {
+        if (!cancelled) out.enqueue(encodeEvent(obj));
+      };
       try {
         while (true) {
           const result = await pump(current.res, out, () => {
@@ -259,39 +276,51 @@ async function difyStream(
           if (result.kind === 'done') break;
           if (result.kind === 'cut') {
             // 完了の知らせが来ないまま切れたら、通信エラーとして知らせる
-            out.enqueue(encodeEvent({ event: 'error', message: ERROR_TEXT.NETWORK }));
+            send({ event: 'error', message: ERROR_TEXT.NETWORK });
             break;
           }
           // --- 答えの途中でエラー（Gemini の混雑はここに来ることが多い）---
-          if (!sentText && isRetryable(result.status, result.code) && retriesLeft > 0) {
+          // 前の通信は使わないので止める（2本つながったままにしない）
+          current.controller.abort();
+          if (!sentText && isRetryable(result.status, result.code) && canRetry() && !cancelled) {
             retriesLeft--;
             console.error('混み合っているので、少し待って送り直します');
             await sleep(DIFY.RETRY_DELAY_MS);
+            if (cancelled) break; // 待っている間に閉じられたら、送り直さない
             const again = await openDify(query, conversationId, apiKey);
+            if (cancelled) {
+              // つないでいる間に閉じられたら、すぐ止める（だれも見ない答えに無料枠を使わない）
+              if (again.ok) again.controller.abort();
+              break;
+            }
             if (again.ok) {
               current = again;
               continue; // 新しい返事を最初から読む
             }
             const message =
               again.status === 0 ? ERROR_TEXT.NETWORK : messageForStatus(again.status, again.code);
-            out.enqueue(encodeEvent({ event: 'error', message }));
+            send({ event: 'error', message });
             break;
           }
-          out.enqueue(
-            encodeEvent({ event: 'error', message: messageForStatus(result.status, result.code) })
-          );
+          send({ event: 'error', message: messageForStatus(result.status, result.code) });
           break;
         }
       } catch (error) {
-        console.error('Dify の答えを読めませんでした:', error instanceof Error ? error.message : error);
-        out.enqueue(encodeEvent({ event: 'error', message: ERROR_TEXT.NETWORK }));
+        if (!cancelled) {
+          console.error('Dify の答えを読めませんでした:', error instanceof Error ? error.message : error);
+        }
+        send({ event: 'error', message: ERROR_TEXT.NETWORK });
         current.controller.abort();
       } finally {
-        out.close();
+        if (!cancelled) out.close();
       }
     },
-    // ブラウザが途中で閉じられたら、Dify との通信も止める（無駄に無料枠を使わない）
+    // ブラウザが途中で閉じられたら、Dify との通信も止める（無駄に無料枠を使わない）。
+    // 注意：いまの Next.js 13.5 では、ブラウザが閉じてもここが呼ばれないことを手元で確かめた
+    // （request.signal も中止にならない）。そのため、送り直しを待つ2秒の間に閉じられると、
+    // 送り直しの1回分はむだになる。Next.js を新しくすれば、ここがそのまま効く。
     cancel() {
+      cancelled = true;
       current.controller.abort();
     },
   });
