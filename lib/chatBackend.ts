@@ -14,7 +14,7 @@
  * Dify の鍵はこのファイル（サーバー側）でだけ使い、ブラウザには送らない。
  */
 
-import { DIFY, ENV_DIFY_API_KEY, TRIAL_ANSWER, TRIAL_STREAM } from './config';
+import { DIFY, ENV_DIFY_API_KEY, ENV_DIFY_API_URL, TRIAL_ANSWER, TRIAL_STREAM } from './config';
 import { missingMessage } from './auth';
 
 /** 画面に出すエラーの文（何が起きたか → どうすればよいか）。鍵や URL は書かない */
@@ -74,21 +74,38 @@ export async function streamAnswer(
   return difyStream(query, difyConversationId, apiKey);
 }
 
+/** Gemini の混雑など、少し待って送り直せば通りそうなエラーか */
+function isRetryable(status: number, code?: unknown): boolean {
+  return status === 429 || status >= 500 || code === 'completion_request_error';
+}
+
+/** 決めた時間だけ待つ */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 本文（少しずつ届く答え）がある Dify の返事 */
+type DifyResponse = Response & { body: ReadableStream<Uint8Array> };
+
+/** openDify の結果。つながったら返事と「通信を止めるスイッチ」、だめなら理由 */
+type Opened =
+  | { ok: true; res: DifyResponse; controller: AbortController }
+  | { ok: false; status: number; code?: unknown };
+
 /**
- * Dify に質問を送り、返事を少しずつ読みながらブラウザ向けの形に直して流す。
+ * ① Dify に質問を送り、返事が始まるまで待つ（つなぐだけ。中身はまだ読まない）。
  */
-async function difyStream(
+async function openDify(
   query: string,
   conversationId: string | null,
   apiKey: string
-): Promise<ChatResult> {
+): Promise<Opened> {
   // 時間切れで通信を止めるための仕組み（AbortController）
   const controller = new AbortController();
   const connectTimer = setTimeout(() => controller.abort(), DIFY.CONNECT_TIMEOUT_MS);
-
-  let res: Response;
   try {
-    res = await fetch(DIFY.CHAT_URL, {
+    // 環境変数 DIFY_API_URL があればそちら（自分で立てた Dify や、手元のテスト用のにせの Dify）
+    const res = await fetch(process.env[ENV_DIFY_API_URL] || DIFY.CHAT_URL, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -104,100 +121,178 @@ async function difyStream(
       signal: controller.signal,
       cache: 'no-store',
     });
-  } catch (error) {
-    clearTimeout(connectTimer);
-    // Vercel のログに残す（鍵は出さない）
-    console.error('Dify に送れませんでした:', error instanceof Error ? error.name : error);
-    return { ok: false, status: 502, message: ERROR_TEXT.NETWORK };
-  }
-  clearTimeout(connectTimer);
-
-  if (!res.ok || !res.body) {
-    const detail = await res.text().catch(() => '');
-    console.error(`Dify がエラーを返しました: ${res.status} ${detail.slice(0, 200)}`);
-    // 会話のIDが Dify に無い（古い・消えた）ときは、新しい会話としてもう一度だけ送る
-    if (res.status === 404 && conversationId) {
-      return difyStream(query, null, apiKey);
+    if (!res.ok || !res.body) {
+      const detail = await res.text().catch(() => '');
+      console.error(`Dify がエラーを返しました: ${res.status} ${detail.slice(0, 200)}`);
+      let code: unknown;
+      try {
+        code = JSON.parse(detail).code;
+      } catch {
+        // 本文が JSON でなければ、種類は分からないまま
+      }
+      return { ok: false, status: res.status, code };
     }
-    return { ok: false, status: 502, message: messageForStatus(res.status) };
+    return { ok: true, res: res as DifyResponse, controller };
+  } catch (error) {
+    // 通信できない・時間切れ。Vercel のログに残す（鍵は出さない）
+    console.error('Dify に送れませんでした:', error instanceof Error ? error.name : error);
+    return { ok: false, status: 0 };
+  } finally {
+    clearTimeout(connectTimer);
   }
+}
 
+/** pump の結果：完了した／Dify がエラーを知らせてきた／完了の知らせが無いまま切れた */
+type PumpResult =
+  | { kind: 'done' }
+  | { kind: 'error'; status: number; code?: unknown }
+  | { kind: 'cut' };
+
+/**
+ * ② Dify から届く "data: {...}" の行を少しずつ読み、答えの文字と完了の知らせをブラウザへ送る。
+ * エラーの知らせはブラウザへ送らずに返す（送り直すかどうかを呼んだ側が決めるため）。
+ *
+ * @param onText  答えの文字をブラウザへ送ったときに呼ぶ（送り直してよいかの判断に使う）
+ */
+async function pump(
+  res: DifyResponse,
+  out: ReadableStreamDefaultController<Uint8Array>,
+  onText: () => void
+): Promise<PumpResult> {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
+  let buffer = '';
+
+  /** 1件分（"data: {...}" の行）を読む。終わりの知らせなら結果を返す */
+  const handle = (part: string): PumpResult | null => {
+    const line = part.split('\n').find((l) => l.startsWith('data:'));
+    if (!line) return null; // "event: ping" などの、中身の無い知らせは飛ばす
+    let data: Record<string, unknown>;
+    try {
+      data = JSON.parse(line.slice(5).trim());
+    } catch {
+      return null;
+    }
+    const event = data.event;
+    if (event === 'message' || event === 'agent_message') {
+      const answer = typeof data.answer === 'string' ? data.answer : '';
+      out.enqueue(encodeEvent({ event: 'message', answer, conversation_id: data.conversation_id }));
+      if (answer) onText();
+    } else if (event === 'message_end') {
+      // 出典（市の資料の中身）などは metadata に入っているが、画面には送らない
+      out.enqueue(encodeEvent({ event: 'message_end', conversation_id: data.conversation_id }));
+      return { kind: 'done' };
+    } else if (event === 'error') {
+      console.error(
+        `Dify の答えの途中でエラー: ${data.status} ${data.code} ${String(data.message).slice(0, 200)}`
+      );
+      const status = typeof data.status === 'number' ? data.status : 500;
+      return { kind: 'error', status, code: data.code };
+    }
+    // workflow_started・node_finished など、ほかの知らせは使わないので飛ばす
+    return null;
+  };
+
+  while (true) {
+    // 次の文字が一定時間届かなければ、止まったとみなす（呼んだ側で通信を切る）
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      idleTimer = setTimeout(() => reject(new Error('idle-timeout')), DIFY.IDLE_TIMEOUT_MS);
+    });
+    const { done, value } = await Promise.race([reader.read(), timeout]).finally(() =>
+      clearTimeout(idleTimer)
+    );
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    // 空行で区切られた1件分ずつに分ける（最後の書きかけは次に回す）
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() ?? '';
+    for (const part of parts) {
+      const result = handle(part);
+      if (result) return result;
+    }
+  }
+  return (buffer && handle(buffer)) || { kind: 'cut' };
+}
+
+/**
+ * Dify に質問を送り、返事を少しずつ読みながらブラウザ向けの形に直して流す。
+ * Gemini の混雑などで断られたときは、答えの文字がまだ届いていなければ、
+ * 少し待って決めた回数（DIFY.RETRY_COUNT）だけ自動で送り直す。
+ */
+async function difyStream(
+  query: string,
+  conversationId: string | null,
+  apiKey: string
+): Promise<ChatResult> {
+  let retriesLeft: number = DIFY.RETRY_COUNT;
+
+  // --- つなぐ（返事が始まる前のエラーは、ここで送り直すか決める）---
+  let opened = await openDify(query, conversationId, apiKey);
+  // 会話のIDが Dify に無い（古い・消えた）ときは、新しい会話として送る
+  if (!opened.ok && opened.status === 404 && conversationId) {
+    conversationId = null;
+    opened = await openDify(query, null, apiKey);
+  }
+  while (!opened.ok && isRetryable(opened.status, opened.code) && retriesLeft > 0) {
+    retriesLeft--;
+    console.error('混み合っているので、少し待って送り直します');
+    await sleep(DIFY.RETRY_DELAY_MS);
+    opened = await openDify(query, conversationId, apiKey);
+  }
+  if (!opened.ok) {
+    const message = opened.status === 0 ? ERROR_TEXT.NETWORK : messageForStatus(opened.status, opened.code);
+    return { ok: false, status: 502, message };
+  }
+
+  // いま読んでいる Dify との通信（送り直したら入れ替わる）
+  let current = opened;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(out) {
-      let buffer = '';
-      let finished = false; // message_end か error を送ったら true
-
-      /** 1件分（"data: {...}" の行）を読んで、必要ならブラウザへ送る */
-      const handle = (part: string) => {
-        const line = part.split('\n').find((l) => l.startsWith('data:'));
-        if (!line) return; // "event: ping" などの、中身の無い知らせは飛ばす
-        let data: Record<string, unknown>;
-        try {
-          data = JSON.parse(line.slice(5).trim());
-        } catch {
-          return;
-        }
-        const event = data.event;
-        if (event === 'message' || event === 'agent_message') {
-          out.enqueue(
-            encodeEvent({
-              event: 'message',
-              answer: typeof data.answer === 'string' ? data.answer : '',
-              conversation_id: data.conversation_id,
-            })
-          );
-        } else if (event === 'message_end') {
-          // 出典（市の資料の中身）などは metadata に入っているが、画面には送らない
-          out.enqueue(encodeEvent({ event: 'message_end', conversation_id: data.conversation_id }));
-          finished = true;
-        } else if (event === 'error') {
-          console.error(
-            `Dify の答えの途中でエラー: ${data.status} ${data.code} ${String(data.message).slice(0, 200)}`
-          );
-          const status = typeof data.status === 'number' ? data.status : 500;
-          out.enqueue(encodeEvent({ event: 'error', message: messageForStatus(status, data.code) }));
-          finished = true;
-        }
-        // workflow_started・node_finished など、ほかの知らせは使わないので飛ばす
-      };
-
+      let sentText = false; // 答えの文字を1つでもブラウザへ送ったか
       try {
-        while (!finished) {
-          // 次の文字が一定時間届かなければ、止まったとみなして通信を切る
-          let idleTimer: ReturnType<typeof setTimeout> | undefined;
-          const timeout = new Promise<never>((_, reject) => {
-            idleTimer = setTimeout(() => reject(new Error('idle-timeout')), DIFY.IDLE_TIMEOUT_MS);
+        while (true) {
+          const result = await pump(current.res, out, () => {
+            sentText = true;
           });
-          const { done, value } = await Promise.race([reader.read(), timeout]).finally(() =>
-            clearTimeout(idleTimer)
-          );
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          // 空行で区切られた1件分ずつに分ける（最後の書きかけは次に回す）
-          const parts = buffer.split('\n\n');
-          buffer = parts.pop() ?? '';
-          for (const part of parts) {
-            handle(part);
-            if (finished) break;
+          if (result.kind === 'done') break;
+          if (result.kind === 'cut') {
+            // 完了の知らせが来ないまま切れたら、通信エラーとして知らせる
+            out.enqueue(encodeEvent({ event: 'error', message: ERROR_TEXT.NETWORK }));
+            break;
           }
+          // --- 答えの途中でエラー（Gemini の混雑はここに来ることが多い）---
+          if (!sentText && isRetryable(result.status, result.code) && retriesLeft > 0) {
+            retriesLeft--;
+            console.error('混み合っているので、少し待って送り直します');
+            await sleep(DIFY.RETRY_DELAY_MS);
+            const again = await openDify(query, conversationId, apiKey);
+            if (again.ok) {
+              current = again;
+              continue; // 新しい返事を最初から読む
+            }
+            const message =
+              again.status === 0 ? ERROR_TEXT.NETWORK : messageForStatus(again.status, again.code);
+            out.enqueue(encodeEvent({ event: 'error', message }));
+            break;
+          }
+          out.enqueue(
+            encodeEvent({ event: 'error', message: messageForStatus(result.status, result.code) })
+          );
+          break;
         }
-        if (!finished && buffer) handle(buffer);
-        // 完了の知らせが来ないまま切れたら、通信エラーとして知らせる
-        if (!finished) out.enqueue(encodeEvent({ event: 'error', message: ERROR_TEXT.NETWORK }));
       } catch (error) {
         console.error('Dify の答えを読めませんでした:', error instanceof Error ? error.message : error);
         out.enqueue(encodeEvent({ event: 'error', message: ERROR_TEXT.NETWORK }));
-        controller.abort();
+        current.controller.abort();
       } finally {
         out.close();
       }
     },
     // ブラウザが途中で閉じられたら、Dify との通信も止める（無駄に無料枠を使わない）
     cancel() {
-      controller.abort();
+      current.controller.abort();
     },
   });
 

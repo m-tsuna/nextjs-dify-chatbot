@@ -34,12 +34,20 @@ export const DIFY = {
   CONNECT_TIMEOUT_MS: 30_000,
   /** 答えが途中で止まったとき、次の文字を待つ上限（ミリ秒） */
   IDLE_TIMEOUT_MS: 30_000,
+  /**
+   * Gemini が混み合っているなどで断られたとき、自動で送り直す回数。
+   * 答えの文字がまだ1つも届いていないときだけ送り直す（途中まで出た答えが二重にならないように）
+   */
+  RETRY_COUNT: 1,
+  /** 送り直す前に待つ時間（ミリ秒）。混雑が少し落ち着くのを待つ */
+  RETRY_DELAY_MS: 2_000,
   /** Dify のログで「Web から来た質問」と分かるように付ける名前 */
   USER: 'web-owner',
 } as const;
 
 /** 環境変数の名前（値は .env.local と Vercel の管理画面にだけ置く） */
 export const ENV_DIFY_API_KEY = 'DIFY_API_KEY'; // Dify の鍵
+export const ENV_DIFY_API_URL = 'DIFY_API_URL'; // Dify の URL を変えるとき（無ければ DIFY.CHAT_URL）
 export const ENV_PASSWORD = 'APP_PASSWORD'; // ログインの合言葉
 export const ENV_SESSION_SECRET = 'SESSION_SECRET'; // Cookie の署名に使う鍵
 
