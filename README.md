@@ -1,6 +1,8 @@
 # nextjs-dify-chatbot
 
-公開 URL（合言葉が要ります）：（公開後に入れます）
+公開 URL（合言葉が要ります）：
+
+https://nextjs-dify-chatbot.vercel.app
 
 Bolt.new（AI が Web アプリを作るサービス）で画面を作り、Claude Code で Dify とつないだ、スマホ向けのチャットボットです。
 答えを作るのは、[Dify](https://dify.ai) で作った「ゴミ分別ボット」（品目名を入れると、ごみの分け方を答える）です。
