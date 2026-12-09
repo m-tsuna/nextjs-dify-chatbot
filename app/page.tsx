@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Bot, Send } from 'lucide-react';
+import { INPUT_LIMITS, TYPING } from '@/lib/config';
+import { rehypeBoldText } from '@/lib/boldText';
 
 /** チャットの1件分のやりとり */
 type ChatMessage = {
@@ -19,6 +21,15 @@ type ChatMessage = {
 /** 通信エラーのときに画面に出す文 */
 const NETWORK_ERROR_TEXT =
   '送れませんでした（通信エラー）→ 電波の良い所でもう一度送ってください';
+
+/**
+ * 画面にそのまま出してよいエラー（サーバーが返した日本語の文）。
+ * これ以外のエラー（ブラウザの英語の「Failed to fetch」など）は、通信エラーの文に置き換える。
+ */
+class ShownError extends Error {}
+
+/** ログインが切れたとき、ログイン画面へ移るまでの待ち時間（ミリ秒）。文を読めるように少し待つ */
+const LOGIN_REDIRECT_DELAY_MS = 2500;
 
 /** 開いた直後にボットが出すあいさつ */
 const GREETING =
@@ -44,7 +55,9 @@ export default function Home() {
   const trimmed = input.trim();
   // 空でも空白だけでも、200文字を超えても送れない
   const canSend =
-    !sending && trimmed.length >= 1 && trimmed.length <= 200;
+    !sending &&
+    trimmed.length >= INPUT_LIMITS.MIN_LENGTH &&
+    trimmed.length <= INPUT_LIMITS.MAX_LENGTH;
 
   // 新しい吹き出しが見えるように、常に一番下までスクロールする
   useEffect(() => {
@@ -68,6 +81,10 @@ export default function Home() {
       { role: 'bot', content: '', streaming: true },
     ]);
 
+    // 届いたけれど、まだ画面に出していない文字（少しずつ出すためにためておく）
+    let pending = '';
+    let typingTimer: ReturnType<typeof setInterval> | undefined;
+
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -80,8 +97,12 @@ export default function Home() {
 
       // 200 以外は、画面に出す文を取り出してエラー表示にする
       if (!response.ok) {
+        // ログインが切れた（401）ときは、文を見せてからログイン画面へ移る
+        if (response.status === 401) {
+          setTimeout(() => window.location.assign('/login'), LOGIN_REDIRECT_DELAY_MS);
+        }
         const data = await response.json().catch(() => null);
-        throw new Error(
+        throw new ShownError(
           data && typeof data.message === 'string'
             ? data.message
             : NETWORK_ERROR_TEXT
@@ -95,10 +116,29 @@ export default function Home() {
 
       // SSE（1行ずつ "data: {JSON}" が届く形）を読む
       const reader = response.body?.getReader();
-      if (!reader) throw new Error(NETWORK_ERROR_TEXT);
+      if (!reader) throw new ShownError(NETWORK_ERROR_TEXT);
 
       const decoder = new TextDecoder();
       let buffer = '';
+      // 答えの文字が届いたか・エラーが届いたか（最後に「空のまま終わった」かを見るため）
+      let receivedText = false;
+      let receivedError = false;
+
+      // ためた文字を、決まった間隔で少しずつ吹き出しに足していく
+      typingTimer = setInterval(() => {
+        if (!pending) return;
+        const size = Math.max(TYPING.MIN_CHARS, Math.ceil(pending.length / TYPING.CATCH_UP_STEPS));
+        const piece = pending.slice(0, size);
+        pending = pending.slice(size);
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.role === 'bot' && last.streaming) {
+            next[next.length - 1] = { ...last, content: last.content + piece };
+          }
+          return next;
+        });
+      }, TYPING.INTERVAL_MS);
 
       while (true) {
         const { done, value } = await reader.read();
@@ -116,41 +156,29 @@ export default function Home() {
             .find((l) => l.startsWith('data: '));
           if (!line) continue;
 
-          const data = JSON.parse(line.slice(6)) as {
+          let data: {
             event: string;
             answer?: string;
             conversation_id?: string;
             message?: string;
           };
+          try {
+            data = JSON.parse(line.slice(6));
+          } catch {
+            continue; // 読めない行は飛ばす
+          }
 
           if (data.event === 'message') {
             // 届いた文字を吹き出しに足していく。会話IDも覚える
             if (data.conversation_id) {
               conversationIdRef.current = data.conversation_id;
             }
-            setMessages((prev) => {
-              const next = [...prev];
-              const last = next[next.length - 1];
-              if (last && last.role === 'bot' && last.streaming) {
-                next[next.length - 1] = {
-                  ...last,
-                  content: last.content + (data.answer ?? ''),
-                };
-              }
-              return next;
-            });
-          } else if (data.event === 'message_end') {
-            // 完了：待ち状態を解除して、吹き出しを確定させる
-            setMessages((prev) => {
-              const next = [...prev];
-              const last = next[next.length - 1];
-              if (last && last.role === 'bot' && last.streaming) {
-                next[next.length - 1] = { ...last, streaming: false };
-              }
-              return next;
-            });
+            if (data.answer) receivedText = true;
+            // すぐには出さず、ためておく（上のタイマーが少しずつ出す）
+            pending += data.answer ?? '';
           } else if (data.event === 'error') {
-            // エラーは bot 吹き出しの代わりに赤い文で出す
+            // エラーは bot 吹き出しの代わりに赤い文で出す（まだ出していない文字は捨てる）
+            pending = '';
             setMessages((prev) => {
               const next = [...prev];
               const last = next[next.length - 1];
@@ -163,25 +191,37 @@ export default function Home() {
               }
               return next;
             });
+            receivedError = true;
+            // 送った質問を入力欄に戻す（打ち直さなくてよい）
+            setInput(query);
           }
         }
       }
 
-      // 最後まで読んでも待ち状態が残っている場合は、ここで解除する
+      // 届いた文字を全部出し終わるまで待ってから、吹き出しを確定させる（message_end の後）
+      while (pending) {
+        await new Promise((resolve) => setTimeout(resolve, TYPING.INTERVAL_MS));
+      }
+      clearInterval(typingTimer);
+
+      // 最後まで読んでも待ち状態が残っている場合は、ここで解除する。
+      // 答えが1文字も届いていなければ、通信エラーとして質問を入力欄に戻す
+      const emptyAnswer = !receivedText && !receivedError;
       setMessages((prev) => {
         const next = [...prev];
         const last = next[next.length - 1];
         if (last && last.role === 'bot' && last.streaming) {
-          next[next.length - 1] = { ...last, streaming: false };
+          next[next.length - 1] = emptyAnswer
+            ? { role: 'bot', content: NETWORK_ERROR_TEXT, isError: true }
+            : { ...last, streaming: false };
         }
         return next;
       });
+      if (emptyAnswer) setInput(query);
     } catch (error) {
       // 失敗：待ち状態の吹き出しを、赤い文（エラー）に置き換える
       const text =
-        error instanceof Error && error.message
-          ? error.message
-          : NETWORK_ERROR_TEXT;
+        error instanceof ShownError && error.message ? error.message : NETWORK_ERROR_TEXT;
       setMessages((prev) => {
         const next = [...prev];
         const last = next[next.length - 1];
@@ -197,6 +237,7 @@ export default function Home() {
       // 送った質問を入力欄に戻す
       setInput(query);
     } finally {
+      clearInterval(typingTimer);
       setSending(false);
     }
   };
@@ -298,6 +339,8 @@ function BotMessage({ message }: { message: ChatMessage }) {
           <ReactMarkdown
             /* HTML は表示しない（react-markdown の標準の安全な動作を使う） */
             disallowedElements={['script', 'style']}
+            /* 【分別区分】と、日本語で崩れやすい **太字** を整える（lib/boldText.ts） */
+            rehypePlugins={[rehypeBoldText]}
             components={{
               /* 余計なHTML属性を付けないようにする */
               a: ({ node, ...props }) => <a {...props} rel="noopener noreferrer" />,

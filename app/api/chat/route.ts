@@ -1,10 +1,9 @@
 /**
- * 「ゴミ分別ボット」のチャットAPI（お試しモード）。
+ * 「ゴミ分別ボット」のチャットAPI。
  *
- * ブラウザから質問を受け取り、決まった答えを少しずつ
- * SSE（Server-Sent Events）形式で返す。
- * あとで Dify の API につなぎ替えるときは、lib/chatBackend.ts の
- * streamAnswer の中身を差し替える。
+ * ブラウザから質問を受け取り、答えを少しずつ SSE（Server-Sent Events）形式で返す。
+ * 答えを作る部分（Dify への中継・お試しモード）は lib/chatBackend.ts の streamAnswer。
+ * ログインと送り元（Origin）の確認は middleware.ts で済んでいる。
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -12,6 +11,8 @@ import { INPUT_LIMITS } from '@/lib/config';
 import { streamAnswer } from '@/lib/chatBackend';
 
 export const dynamic = 'force-dynamic';
+// Vercel でこの API を動かしてよい最長の秒数（Dify の答えが長くても途中で切られないように）
+export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
   // 送られてきた JSON から質問（query）と会話IDを取り出す
@@ -55,15 +56,21 @@ export async function POST(request: NextRequest) {
       ? conversation_id
       : null;
 
+  // 答えを用意する。Dify につながらないときは、画面に出す文を JSON で返す
+  const result = await streamAnswer(trimmedQuery, conversationId);
+  if (!result.ok) {
+    return NextResponse.json({ message: result.message }, { status: result.status });
+  }
+
   // 答えを SSE 形式のストリームとして返す
-  return new NextResponse(streamAnswer(trimmedQuery, conversationId), {
+  return new NextResponse(result.stream, {
     status: 200,
     headers: {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
-      // お試しモードであることを示す目印（画面に小さな帯を出すのに使う）
-      'x-chat-mode': 'trial',
+      // dify か trial（お試しモード）か。trial のときだけ画面に小さな帯を出す
+      'x-chat-mode': result.mode,
     },
   });
 }

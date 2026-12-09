@@ -1,0 +1,75 @@
+# nextjs-dify-chatbot
+
+公開 URL（合言葉が要ります）：（公開後に入れます）
+
+Bolt.new（AI が Web アプリを作るサービス）で画面を作り、Claude Code で Dify とつないだ、スマホ向けのチャットボットです。
+答えを作るのは、[Dify](https://dify.ai) で作った「ゴミ分別ボット」（品目名を入れると、ごみの分け方を答える）です。
+**画面は自分で作り、答えを作る部分だけ Dify に API で頼む**、という役割分担を練習するために作りました。
+
+## できること
+
+- 品目名（例：スプレー缶）を送ると、ボットの答えが吹き出しで出る
+- 答えは文字が少しずつ出る（ストリーミング）。待っている間は「・・・」が動く
+- 「じゃあキャップは？」のような続きの質問が通じる（ページを読み直すと新しい会話）
+- 【分別区分】は太字、手順は箇条書きで表示
+- エラーは「何が起きたか → どうすればよいか」を表示し、送った質問を入力欄に戻す
+- 合言葉でログイン（30日間覚える）
+
+## 使う技術
+
+| 項目 | 使ったもの |
+|---|---|
+| 言語 | TypeScript |
+| Web の道具 | Next.js 13（App Router）・React・Tailwind CSS・react-markdown |
+| 答えを作る AI | Dify（チャットボット＋ナレッジ）・Gemini。Dify の Chat Messages API（`response_mode: streaming`） |
+| 公開先 | Vercel |
+| 作り方 | Bolt.new で画面とお試しモード（指示1回）→ GitHub 連携 → Claude Code でログイン・Dify 連携・テスト |
+
+## 仕組み
+
+```
+ブラウザ（app/page.tsx）
+  │ POST /api/chat { query, conversation_id }   ← 合言葉の Cookie 付き
+  ▼
+関所（middleware.ts）… ログインしていない・別のサイトからの送信を止める
+  ▼
+API（app/api/chat/route.ts → lib/chatBackend.ts）… Dify の鍵はここだけ
+  │ POST https://api.dify.ai/v1/chat-messages（streaming）
+  ▼
+Dify から "data: {...}" の行が少しずつ届く → 答えの文字と会話IDだけを取り出して、そのままブラウザへ流す
+```
+
+- **Dify の鍵はブラウザに置かない**：ブラウザの中身は誰でも見られるので、自分のサーバー（Next.js の API）が中継する
+- **答えを少しずつ出す**：Dify（Gemini）は答えを数回にまとめて送ってくるので、画面で届いた文字をため、20ミリ秒ごとに数文字ずつ足す（`lib/config.ts` の `TYPING`）
+- **太字を整える**：「は\*\*【小物金属】\*\*）」のように日本語の中の `**` は Markdown の決まりで太字にならないため、表示用の部品に直したあとで `**…**` と `【…】` を太字にする（`lib/boldText.ts`）。HTML の文字列は作らないので、答えに `<script>` などが入っても動かない
+- **お試しモード**：`DIFY_API_KEY` が無いとき（Bolt.new のプレビュー・手元）は、決まった答えを返す。本番（Vercel）で鍵が無いときは「設定が足りません」を出す
+
+## 事前準備
+
+1. Node.js（18 以上）
+2. Dify でチャットボットを作り、「API アクセス」で API キー（`app-` で始まる）を作る
+
+## 秘密ファイルの用意の仕方
+
+`.env.local` を作り、次の3つを入れます（GitHub には載りません）。
+
+```
+DIFY_API_KEY=Dify の API キー（app-…）
+APP_PASSWORD=ログインの合言葉
+SESSION_SECRET=ログインの印に署名する長い文字（node -e "console.log(require('crypto').randomBytes(32).toString('hex'))" で作る）
+```
+
+Vercel では、同じ名前で管理画面の環境変数に入れます。足りないときは「設定が足りません（変数名）→ Vercel の環境変数に入れてください」と出ます。
+
+## 使い方
+
+```
+npm install
+npm run dev
+```
+
+http://localhost:3000 を開き、合言葉を入れてログインします。品目名を入れて送信（PC は Enter、Shift+Enter で改行）。
+
+## 設定を変えるとき
+
+待ち時間の上限・文字数の上限・Dify の URL・文字を出す速さは `lib/config.ts` にまとめています。
