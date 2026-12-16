@@ -87,11 +87,13 @@ export default function Home() {
     setHistoryLoaded(true);
   }, []);
 
-  // 答えが出きるたびに（送っている途中は保存しない）、会話をスマホに保存する
+  // 答えが出きるたびに（送っている途中は保存しない）、会話をスマホに保存する。
+  // 「新しい会話」の「元に戻す」が出ている間も保存しない（その間に閉じても、前の会話が消えないように）。
+  // 「元に戻す」が消えたら、もう一度ここが動いて保存する
   useEffect(() => {
-    if (!historyLoaded || sending) return;
+    if (!historyLoaded || sending || undo) return;
     saveHistory(pickMessagesToSave(messages), conversationIdRef.current);
-  }, [messages, sending, historyLoaded]);
+  }, [messages, sending, historyLoaded, undo]);
 
   // 「元に戻す」は決めた時間だけ出して、消す
   useEffect(() => {

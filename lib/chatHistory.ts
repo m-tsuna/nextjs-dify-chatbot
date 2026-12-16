@@ -40,8 +40,11 @@ export function pickMessagesToSave(messages: ScreenMessage[]): SavedMessage[] {
   for (let i = 1; i < messages.length; i++) {
     const m = messages[i];
     if (m.streaming || m.isError || m.isNotice) continue;
-    // 次の吹き出しがエラーなら、その質問も残さない（答えの無い質問だけが残らないように）
-    const next = messages[i + 1];
+    // 次の吹き出しがエラーなら、その質問も残さない（答えの無い質問だけが残らないように）。
+    // 間に灰色のお知らせが挟まることがあるので、お知らせは飛ばして次を見る
+    let j = i + 1;
+    while (j < messages.length && messages[j].isNotice) j++;
+    const next = messages[j];
     if (m.role === 'user' && next && (next.isError || next.streaming)) continue;
     picked.push({ role: m.role, content: m.content });
   }
@@ -74,10 +77,14 @@ export function loadHistory(): SavedHistory | null {
   }
 }
 
-/** 会話を保存する。吹き出しが無ければ消す。保存場所が使えないときは何もしない */
+/**
+ * 会話を保存する。保存場所が使えないときは何もしない。
+ * 吹き出しが無いときは、会話IDが残っていても丸ごと消す
+ * （画面はあいさつだけなのに、読み直すと裏で前の会話の続きになる、を防ぐ）
+ */
 export function saveHistory(messages: SavedMessage[], conversationId: string | null): void {
   try {
-    if (messages.length === 0 && !conversationId) {
+    if (messages.length === 0) {
       localStorage.removeItem(CHAT_HISTORY.STORAGE_KEY);
       return;
     }
