@@ -48,6 +48,8 @@ export const DIFY = {
   RETRY_DEADLINE_MS: 20_000,
   /** Dify のログで「Web から来た質問」と分かるように付ける名前 */
   USER: 'web-owner',
+  /** 「答えを止めて」と Dify に頼むとき、返事を待つ上限（ミリ秒） */
+  STOP_TIMEOUT_MS: 5_000,
 } as const;
 
 /**
@@ -73,6 +75,20 @@ export const SHARE = {
   DONE_MS: 2_000,
   /** 「送る」を押してからこの時間（ミリ秒）は、続けて押されても無視する（2回押しで二重に開かない） */
   TAP_GUARD_MS: 1_000,
+} as const;
+
+/** 答えを途中で止める設定 */
+export const STOP = {
+  /**
+   * 送ってからこの時間（ミリ秒）は「止める」を押しても無視する。
+   * 送信ボタンを2回押したとき、2回目が同じ場所に出た「止める」を押してしまわないように
+   */
+  TAP_GUARD_MS: 500,
+  /**
+   * 止めたあと、Dify に「止めて」と頼むために裏で通信を読み続ける上限（ミリ秒）。
+   * 仕事の番号（task_id）が届くのを待つため。Vercel はこの API を最長60秒で止める
+   */
+  DRAIN_MS: 60_000,
 } as const;
 
 /** 環境変数の名前（値は .env.local と Vercel の管理画面にだけ置く） */

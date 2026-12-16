@@ -91,6 +91,7 @@ export async function middleware(req: NextRequest) {
 }
 
 // この関所を通る道を決めています。
+// 「答えを止める」API（/api/chat/stop）も、ログインと送り元の確認を通す
 export const config = {
-  matcher: ['/', '/api/chat'],
+  matcher: ['/', '/api/chat', '/api/chat/stop'],
 };

@@ -173,6 +173,8 @@ async function pump(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  /** 最後に画面へ送った task_id（同じ番号を何度も送らない） */
+  let lastTaskId = '';
 
   /** 1件分（"data: {...}" の行）を読む。終わりの知らせなら結果を返す */
   const handle = (part: string): PumpResult | null => {
@@ -185,6 +187,12 @@ async function pump(
       return null;
     }
     const event = data.event;
+    // 答えを作る仕事の番号（task_id）を、最初に分かった時点で画面へ送る。
+    // 画面で「止める」を押したときに、この番号で Dify に「止めて」と頼む（送り直したら番号が変わるので、変わるたびに送る）
+    if (typeof data.task_id === 'string' && data.task_id && data.task_id !== lastTaskId) {
+      lastTaskId = data.task_id;
+      out.enqueue(encodeEvent({ event: 'task', task_id: data.task_id }));
+    }
     if (event === 'message' || event === 'agent_message') {
       const answer = typeof data.answer === 'string' ? data.answer : '';
       // 文字が空の知らせは送らない（送り直したときに、使わなかった会話IDが画面に届かないように）
@@ -357,4 +365,56 @@ function trialStream(conversationId: string | null): ReadableStream<Uint8Array> 
       }
     },
   });
+}
+
+/** task_id として受け付ける形（英数字とハイフンだけ。URL に入れるので、ほかの文字は断る） */
+const TASK_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/;
+
+/** task_id の形が正しいか */
+export function isValidTaskId(taskId: unknown): taskId is string {
+  return typeof taskId === 'string' && TASK_ID_PATTERN.test(taskId);
+}
+
+/**
+ * 画面で「止める」を押したとき、Dify に「この答えを作るのを止めて」と頼む。
+ * 画面が通信を切っても、Dify と Gemini は答えを最後まで作り続けて無料枠を使うため。
+ * （Next.js 13.5 では、画面が切ったことにサーバーが気づけないので、画面から明示的に頼んでもらう）
+ *
+ * Dify の API：POST {質問を送る URL}/{task_id}/stop　本文 {"user": "web-owner"}
+ *
+ * @returns 頼めたら ok: true。お試しモード（鍵が無い・本番以外）は何もしないで ok: true
+ */
+export async function stopAnswer(
+  taskId: string
+): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+  const apiKey = process.env[ENV_DIFY_API_KEY];
+  if (!apiKey) {
+    if (process.env.NODE_ENV === 'production') {
+      return { ok: false, status: 500, message: missingMessage(ENV_DIFY_API_KEY) };
+    }
+    return { ok: true }; // お試しモードには止める相手がいない
+  }
+  const chatUrl = process.env[ENV_DIFY_CHAT_URL] || DIFY.CHAT_URL;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DIFY.STOP_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${chatUrl.replace(/\/+$/, '')}/${taskId}/stop`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: DIFY.USER }),
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      console.error(`Dify が「止める」を断りました: ${res.status} ${detail.slice(0, 200)}`);
+      return { ok: false, status: 502, message: messageForStatus(res.status) };
+    }
+    return { ok: true };
+  } catch (error) {
+    console.error('Dify に「止める」を送れませんでした:', error instanceof Error ? error.name : error);
+    return { ok: false, status: 502, message: ERROR_TEXT.NETWORK };
+  } finally {
+    clearTimeout(timer);
+  }
 }
