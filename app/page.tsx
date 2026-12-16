@@ -51,11 +51,16 @@ const GREETING_MESSAGE: ChatMessage = { role: 'bot', content: GREETING };
 /** 答えを送るときに出す文 */
 const SHARE_TEXT = {
   COPIED: 'コピーしました → LINE などに貼り付けてください',
+  SHARE_REFUSED: '共有の画面を開けませんでした',
   FAILED: '送れませんでした → 答えを長押ししてコピーしてください',
 } as const;
 
-/** 画面の下に少しのあいだ出すお知らせ */
-type Toast = { text: string; isError: boolean };
+/** 画面の下に少しのあいだ出すお知らせ。action があると、右にボタンを出す */
+type Toast = {
+  text: string;
+  isError: boolean;
+  action?: { label: string; onClick: () => void };
+};
 
 /** 保存した会話の続きが Dify で使えなかったときに出す文 */
 const CONVERSATION_RESET_TEXT =
@@ -72,6 +77,8 @@ export default function Home() {
   const [toast, setToast] = useState<Toast | null>(null);
   /** 送ったばかりの答えの番号（ボタンを少しのあいだ「送りました ✓」にする） */
   const [sharedIndex, setSharedIndex] = useState<number | null>(null);
+  /** 共有の画面を開いている間は true（続けて押されても、二重に開かない） */
+  const sharingRef = useRef(false);
   /** 入力欄の中身 */
   const [input, setInput] = useState('');
   /** 答えを待っている間は true（送信ボタンを押せなくする） */
@@ -119,7 +126,10 @@ export default function Home() {
   // お知らせは決めた時間だけ出して、消す
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), toast.isError ? SHARE.ERROR_TOAST_MS : SHARE.TOAST_MS);
+    const timer = setTimeout(
+      () => setToast(null),
+      toast.isError || toast.action ? SHARE.ERROR_TOAST_MS : SHARE.TOAST_MS
+    );
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -144,8 +154,13 @@ export default function Home() {
    * 共有の画面が使えないブラウザでは、文をコピーする。
    */
   const shareAnswer = async (index: number) => {
+    // 共有の画面が開いている間に続けて押されたら、何もしない
+    if (sharingRef.current) return;
     const text = buildShareText(questionBefore(index), messages[index].content);
-    /** コピーする（共有の画面が使えないとき） */
+    /**
+     * コピーする。iPhone の Safari は、押した直後でないとコピーさせないので、
+     * 必ずボタンを押したその場で呼ぶ（ほかの処理を待ったあとに呼ばない）
+     */
     const copy = async () => {
       try {
         await navigator.clipboard.writeText(text);
@@ -155,20 +170,37 @@ export default function Home() {
         setToast({ text: SHARE_TEXT.FAILED, isError: true });
       }
     };
-    // iPhone の Safari は、押した直後でないと共有の画面を開かせないので、待たずにすぐ呼ぶ
-    if (typeof navigator.share === 'function') {
-      try {
-        await navigator.share({ text });
-        setSharedIndex(index);
-      } catch (error) {
-        // 共有の画面で「キャンセル」したときは、何も出さない
-        if (error instanceof DOMException && error.name === 'AbortError') return;
-        // それ以外（許可されていないなど）は、コピーに切り替える
-        await copy();
-      }
+    // 共有の画面が無いブラウザでは、その場でコピーする
+    if (typeof navigator.share !== 'function') {
+      await copy();
       return;
     }
-    await copy();
+    // iPhone の Safari は、押した直後でないと共有の画面を開かせないので、待たずにすぐ呼ぶ
+    sharingRef.current = true;
+    try {
+      await navigator.share({ text });
+      setSharedIndex(index);
+    } catch (error) {
+      const name = error instanceof DOMException || error instanceof Error ? error.name : '';
+      // 共有の画面を開かせてもらえなかったとき（アプリの中のブラウザなど）は、
+      // 「コピーする」ボタンを出す。もう一度押してもらえば、その場でコピーできる
+      if (name === 'NotAllowedError' || name === 'TypeError') {
+        setToast({
+          text: SHARE_TEXT.SHARE_REFUSED,
+          isError: false,
+          action: {
+            label: 'コピーする',
+            onClick: () => {
+              setToast(null);
+              copy();
+            },
+          },
+        });
+      }
+      // 「キャンセル」（AbortError）などは、何も出さない
+    } finally {
+      sharingRef.current = false;
+    }
   };
 
   /** 会話を消して、あいさつだけにする（しばらく「元に戻す」で戻せる） */
@@ -452,14 +484,23 @@ export default function Home() {
       <footer className="shrink-0 border-t bg-white px-3 py-2">
         {/* 「コピーしました」などのお知らせ */}
         {toast && (
-          <p
+          <div
             role="status"
-            className={`mx-auto mb-2 max-w-md rounded-xl px-4 py-2.5 text-sm ${
+            className={`mx-auto mb-2 flex max-w-md items-center justify-between gap-2 rounded-xl px-4 py-2.5 text-sm ${
               toast.isError ? 'bg-red-50 text-red-700' : 'bg-gray-800 text-white'
             }`}
           >
-            {toast.text}
-          </p>
+            <span>{toast.text}</span>
+            {toast.action && (
+              <button
+                type="button"
+                onClick={toast.action.onClick}
+                className="min-h-11 shrink-0 px-2 font-bold text-emerald-300 active:scale-95"
+              >
+                {toast.action.label}
+              </button>
+            )}
+          </div>
         )}
         {/* 「新しい会話」を押した直後だけ出す */}
         {undo && (

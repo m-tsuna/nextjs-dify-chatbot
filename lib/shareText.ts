@@ -9,15 +9,16 @@
 export function toPlainText(markdown: string): string {
   return (
     markdown
-      // [文字](URL) → 文字 URL（URL は残す）
-      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1 $2')
-      // 太字・斜体の印（** と __）を取る
+      // [文字](URL) → 文字 URL（URL は残す）。文字が URL そのものなら URL を1回だけ
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, text: string, url: string) =>
+        text === url || /^https?:\/\//.test(text) ? url : `${text} ${url}`
+      )
+      // 太字の印（**）を取る。__ は URL の中に出ることがあり、答えでは使われないので触らない
       .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
-      .replace(/__([^_\n]+?)__/g, '$1')
-      // 見出しの印（# ）を取る
-      .replace(/^#{1,6}\s+/gm, '')
-      // 箇条書きの印（- や * ）を「・」にする
-      .replace(/^\s*[-*+]\s+/gm, '・')
+      // 見出しの印（# ）を取る（[ \t] にして、前後の空行は消さない）
+      .replace(/^#{1,6}[ \t]+/gm, '')
+      // 箇条書きの印（- や * ）を「・」にする（空行は消さない）
+      .replace(/^[ \t]*[-*+][ \t]+/gm, '・')
       // 残った ** を取る（閉じていない印など）
       .replace(/\*\*/g, '')
       // 空行が続くときは1つにまとめる
