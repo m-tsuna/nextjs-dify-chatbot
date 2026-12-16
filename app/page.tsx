@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { Bot, Check, MessageSquarePlus, Send, Share2 } from 'lucide-react';
+import { Bot, Check, MessageSquarePlus, Send, Share2, Square } from 'lucide-react';
 import { CHAT_HISTORY, INPUT_LIMITS, SHARE, TYPING } from '@/lib/config';
 import { buildShareText } from '@/lib/shareText';
 import { loadHistory, pickMessagesToSave, saveHistory } from '@/lib/chatHistory';
@@ -20,6 +20,8 @@ type ChatMessage = {
   isError?: boolean;
   /** true のときは、灰色の小さなお知らせとして出す（保存しない） */
   isNotice?: boolean;
+  /** true のときは、答えの途中で「止める」を押した答え（「送る」ボタンを出さない） */
+  stopped?: boolean;
 };
 
 /** 「新しい会話」を押す前の会話（「元に戻す」で戻すために取っておく） */
@@ -62,6 +64,12 @@ type Toast = {
   action?: { label: string; onClick: () => void };
 };
 
+/** 答えの途中で止めたとき、止めたところまでの答えの後ろに付ける文 */
+const STOPPED_SUFFIX = '（ここで止めました）';
+
+/** 答えが出る前に止めたときに出すお知らせ */
+const STOPPED_BEFORE_ANSWER_TEXT = '答えが出る前に止めました（質問を入力欄に戻しました）';
+
 /** 保存した会話の続きが Dify で使えなかったときに出す文 */
 const CONVERSATION_RESET_TEXT =
   '前の会話の続きは使えなくなったので、新しい会話で答えました';
@@ -77,6 +85,12 @@ export default function Home() {
   const [toast, setToast] = useState<Toast | null>(null);
   /** 送ったばかりの答えの番号（ボタンを少しのあいだ「送りました ✓」にする） */
   const [sharedIndex, setSharedIndex] = useState<number | null>(null);
+  /** いま届いている途中の通信を止めるスイッチ（AbortController）。答えを待っていないときは null */
+  const abortRef = useRef<AbortController | null>(null);
+  /** 「止める」が押されたら true（止めたことによる通信の中断を、エラーとして出さないため） */
+  const stopRequestedRef = useRef(false);
+  /** いま答えを作っている Dify の仕事の番号（task_id）。「止めて」と頼むときに使う */
+  const taskIdRef = useRef<string | null>(null);
   /**
    * 最後に「送る」を押した時刻。すぐあとに続けて押されたら無視する（二重に開かない）。
    * 「共有の画面を閉じるまで」にしないのは、iPhone では閉じ方によって閉じた知らせが来ず、
@@ -237,6 +251,12 @@ export default function Home() {
     // 新しく質問したら、「新しい会話」の取り消しはもうできない
     setUndo(null);
 
+    // 「止める」で通信を止められるように、スイッチを用意する
+    const controller = new AbortController();
+    abortRef.current = controller;
+    stopRequestedRef.current = false;
+    taskIdRef.current = null;
+
     // 自分の吹き出しと、 bot の「待ち状態」の吹き出しを追加する
     setMessages((prev) => [
       ...prev,
@@ -247,6 +267,45 @@ export default function Home() {
     // 届いたけれど、まだ画面に出していない文字（少しずつ出すためにためておく）
     let pending = '';
     let typingTimer: ReturnType<typeof setInterval> | undefined;
+    // 答えの文字を1つでも画面に出したか（止めたときに、どちらの止め方にするかを決める）
+    let shownAny = false;
+
+    /**
+     * 「止める」が押されたあとの片付け。
+     * - 答えが少しでも出ていたら：出たところまでに「（ここで止めました）」を付けて確定する（まだ出していない文字は捨てる）
+     * - まだ出ていなければ：質問と「・・・」の吹き出しを消し、お知らせを出して、質問を入力欄に戻す（打ち間違いをすぐ直せる）
+     */
+    const finishStopped = () => {
+      clearInterval(typingTimer);
+      pending = '';
+      if (shownAny) {
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.role === 'bot' && last.streaming) {
+            next[next.length - 1] = {
+              role: 'bot',
+              content: `${last.content}\n\n${STOPPED_SUFFIX}`,
+              stopped: true,
+            };
+          }
+          return next;
+        });
+        return;
+      }
+      setMessages((prev) => {
+        // 「・・・」の吹き出しが無ければ（エラーの文に変わったあとなど）、何もしない
+        if (!prev.length || !prev[prev.length - 1].streaming) return prev;
+        const next = [...prev];
+        // 「・・・」の吹き出しを消す
+        next.pop();
+        // その前のお知らせ（前の会話が使えなかった、など）と、送った質問を消す
+        while (next.length && next[next.length - 1].isNotice) next.pop();
+        if (next.length && next[next.length - 1].role === 'user') next.pop();
+        return [...next, { role: 'bot', content: STOPPED_BEFORE_ANSWER_TEXT, isNotice: true }];
+      });
+      setInput(query);
+    };
 
     try {
       const response = await fetch('/api/chat', {
@@ -256,6 +315,7 @@ export default function Home() {
           query,
           conversation_id: conversationIdRef.current,
         }),
+        signal: controller.signal, // 「止める」で通信を止められるように
       });
 
       // 200 以外は、画面に出す文を取り出してエラー表示にする
@@ -302,6 +362,7 @@ export default function Home() {
         const size = Math.max(TYPING.MIN_CHARS, Math.ceil(pending.length / TYPING.CATCH_UP_STEPS));
         const piece = pending.slice(0, size);
         pending = pending.slice(size);
+        shownAny = true;
         setMessages((prev) => {
           const next = [...prev];
           const last = next[next.length - 1];
@@ -333,6 +394,7 @@ export default function Home() {
             answer?: string;
             conversation_id?: string;
             message?: string;
+            task_id?: string;
           };
           try {
             data = JSON.parse(line.slice(6));
@@ -340,7 +402,10 @@ export default function Home() {
             continue; // 読めない行は飛ばす
           }
 
-          if (data.event === 'message') {
+          if (data.event === 'task') {
+            // 答えを作る仕事の番号。「止める」を押したら、この番号で Dify に「止めて」と頼む
+            if (data.task_id) taskIdRef.current = data.task_id;
+          } else if (data.event === 'message') {
             // 届いた文字を吹き出しに足していく。会話IDも覚える
             if (data.conversation_id) {
               conversationIdRef.current = data.conversation_id;
@@ -371,10 +436,15 @@ export default function Home() {
       }
 
       // 届いた文字を全部出し終わるまで待ってから、吹き出しを確定させる（message_end の後）
-      while (pending) {
+      while (pending && !stopRequestedRef.current) {
         await new Promise((resolve) => setTimeout(resolve, TYPING.INTERVAL_MS));
       }
       clearInterval(typingTimer);
+      // 答えを全部受け取ったあと、画面に出している途中で止められたとき
+      if (stopRequestedRef.current) {
+        finishStopped();
+        return;
+      }
 
       // 最後まで読んでも待ち状態が残っている場合は、ここで解除する。
       // 答えが1文字も届いていなければ、通信エラーとして質問を入力欄に戻す
@@ -391,6 +461,11 @@ export default function Home() {
       });
       if (emptyAnswer) setInput(query);
     } catch (error) {
+      // 「止める」で通信を止めたときは、エラーにしないで片付ける
+      if (stopRequestedRef.current) {
+        finishStopped();
+        return;
+      }
       // 失敗：待ち状態の吹き出しを、赤い文（エラー）に置き換える
       const text =
         error instanceof ShownError && error.message ? error.message : NETWORK_ERROR_TEXT;
@@ -410,7 +485,33 @@ export default function Home() {
       setInput(query);
     } finally {
       clearInterval(typingTimer);
+      abortRef.current = null;
       setSending(false);
+    }
+  };
+
+  /**
+   * 「■ 止める」を押したとき。届いている途中の通信を止め、Dify にも「止めて」と頼む。
+   * 画面の通信を止めるだけだと、Dify と Gemini は答えを最後まで作り続けて無料枠を使うため。
+   */
+  const stopAnswer = () => {
+    const controller = abortRef.current;
+    if (!controller || stopRequestedRef.current) return;
+    stopRequestedRef.current = true;
+    const taskId = taskIdRef.current;
+    // 画面の通信を止める（文字はその場で止まる。片付けは sendMessage の中で行う）
+    controller.abort();
+    if (taskId) {
+      // 結果は待たない（止まらなくても、画面ではもう止まっている）。
+      // keepalive：すぐページを閉じても、この知らせは送りきる
+      fetch('/api/chat/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task_id: taskId }),
+        keepalive: true,
+      }).catch(() => {
+        // 頼めなくても画面の動きは変わらないので、知らせない
+      });
     }
   };
 
@@ -468,7 +569,10 @@ export default function Home() {
                 key={i}
                 message={msg}
                 // 送れるのは、出きった答えだけ（あいさつ・答えの途中・エラーには出さない）
-                canShare={i > 0 && !msg.streaming && !msg.isError && msg.content !== ''}
+                // 送れるのは、出きった答えだけ（途中で止めた答えも送らない）
+                canShare={
+                  i > 0 && !msg.streaming && !msg.isError && !msg.stopped && msg.content !== ''
+                }
                 shared={sharedIndex === i}
                 onShare={() => shareAnswer(i)}
               />
@@ -530,15 +634,28 @@ export default function Home() {
             inputMode="text"
             className="min-h-11 flex-1 resize-none rounded-xl border border-gray-300 px-3 py-2.5 text-base leading-6 outline-none placeholder:text-gray-400 focus:border-emerald-500"
           />
-          <button
-            type="button"
-            onClick={sendMessage}
-            disabled={!canSend}
-            aria-label="送信"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white transition disabled:cursor-not-allowed disabled:bg-gray-300 hover:not-disabled:bg-emerald-700 active:not-disabled:scale-95"
-          >
-            <Send className="size-5" aria-hidden />
-          </button>
+          {/* 答えを待っている間・出ている間は「■ 止める」、それ以外は送信ボタン */}
+          {sending ? (
+            <button
+              type="button"
+              onClick={stopAnswer}
+              aria-label="止める"
+              className="flex h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-gray-800 px-3 text-sm font-bold text-white transition hover:bg-gray-700 active:scale-95 active:bg-red-600"
+            >
+              <Square className="size-4 fill-current" aria-hidden />
+              止める
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={sendMessage}
+              disabled={!canSend}
+              aria-label="送信"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white transition disabled:cursor-not-allowed disabled:bg-gray-300 hover:not-disabled:bg-emerald-700 active:not-disabled:scale-95"
+            >
+              <Send className="size-5" aria-hidden />
+            </button>
+          )}
         </div>
       </footer>
     </div>

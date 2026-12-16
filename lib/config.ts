@@ -48,6 +48,8 @@ export const DIFY = {
   RETRY_DEADLINE_MS: 20_000,
   /** Dify のログで「Web から来た質問」と分かるように付ける名前 */
   USER: 'web-owner',
+  /** 「答えを止めて」と Dify に頼むとき、返事を待つ上限（ミリ秒） */
+  STOP_TIMEOUT_MS: 5_000,
 } as const;
 
 /**

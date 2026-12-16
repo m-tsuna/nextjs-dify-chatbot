@@ -13,6 +13,8 @@ import { CHAT_HISTORY } from './config';
 export type SavedMessage = {
   role: 'bot' | 'user';
   content: string;
+  /** true のときは、答えの途中で止めた答え（読み直しても「送る」ボタンを出さない） */
+  stopped?: boolean;
 };
 
 /** 保存する中身 */
@@ -46,7 +48,7 @@ export function pickMessagesToSave(messages: ScreenMessage[]): SavedMessage[] {
     while (j < messages.length && messages[j].isNotice) j++;
     const next = messages[j];
     if (m.role === 'user' && next && (next.isError || next.streaming)) continue;
-    picked.push({ role: m.role, content: m.content });
+    picked.push(m.stopped ? { role: m.role, content: m.content, stopped: true } : { role: m.role, content: m.content });
   }
   return picked.slice(-CHAT_HISTORY.MAX_MESSAGES);
 }
@@ -66,7 +68,8 @@ export function loadHistory(): SavedHistory | null {
           (m.role === 'bot' || m.role === 'user') &&
           typeof m.content === 'string'
       )
-      .slice(-CHAT_HISTORY.MAX_MESSAGES);
+      .slice(-CHAT_HISTORY.MAX_MESSAGES)
+      .map((m) => (m.stopped === true ? { role: m.role, content: m.content, stopped: true } : { role: m.role, content: m.content }));
     return {
       messages,
       conversationId: typeof data.conversationId === 'string' ? data.conversationId : null,
