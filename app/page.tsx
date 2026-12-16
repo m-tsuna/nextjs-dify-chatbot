@@ -77,8 +77,12 @@ export default function Home() {
   const [toast, setToast] = useState<Toast | null>(null);
   /** 送ったばかりの答えの番号（ボタンを少しのあいだ「送りました ✓」にする） */
   const [sharedIndex, setSharedIndex] = useState<number | null>(null);
-  /** 共有の画面を開いている間は true（続けて押されても、二重に開かない） */
-  const sharingRef = useRef(false);
+  /**
+   * 最後に「送る」を押した時刻。すぐあとに続けて押されたら無視する（二重に開かない）。
+   * 「共有の画面を閉じるまで」にしないのは、iPhone では閉じ方によって閉じた知らせが来ず、
+   * ずっと押せなくなることがあるため
+   */
+  const lastShareAtRef = useRef(0);
   /** 入力欄の中身 */
   const [input, setInput] = useState('');
   /** 答えを待っている間は true（送信ボタンを押せなくする） */
@@ -154,8 +158,10 @@ export default function Home() {
    * 共有の画面が使えないブラウザでは、文をコピーする。
    */
   const shareAnswer = async (index: number) => {
-    // 共有の画面が開いている間に続けて押されたら、何もしない
-    if (sharingRef.current) return;
+    // 押した直後に続けて押されたら、何もしない
+    const now = Date.now();
+    if (now - lastShareAtRef.current < SHARE.TAP_GUARD_MS) return;
+    lastShareAtRef.current = now;
     const text = buildShareText(questionBefore(index), messages[index].content);
     /**
      * コピーする。iPhone の Safari は、押した直後でないとコピーさせないので、
@@ -176,7 +182,6 @@ export default function Home() {
       return;
     }
     // iPhone の Safari は、押した直後でないと共有の画面を開かせないので、待たずにすぐ呼ぶ
-    sharingRef.current = true;
     try {
       await navigator.share({ text });
       setSharedIndex(index);
@@ -197,9 +202,7 @@ export default function Home() {
           },
         });
       }
-      // 「キャンセル」（AbortError）などは、何も出さない
-    } finally {
-      sharingRef.current = false;
+      // 「キャンセル」（AbortError）や、開いている間に押された（InvalidStateError）ときは、何も出さない
     }
   };
 
