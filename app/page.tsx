@@ -95,6 +95,8 @@ export default function Home() {
   const [sharedIndex, setSharedIndex] = useState<number | null>(null);
   /** いま答えを待っている質問（答えを待っていないときは null） */
   const activeRef = useRef<ActiveRequest | null>(null);
+  /** 「止める」を押せるようになったら true（送ってすぐは押せない見た目にする） */
+  const [stopArmed, setStopArmed] = useState(false);
   /**
    * 最後に「送る」を押した時刻。すぐあとに続けて押されたら無視する（二重に開かない）。
    * 「共有の画面を閉じるまで」にしないのは、iPhone では閉じ方によって閉じた知らせが来ず、
@@ -295,20 +297,23 @@ export default function Home() {
 
     /**
      * 「止める」が押されたあとの片付け。
-     * - 答えが少しでも出ていたら：出たところまでに「（ここで止めました）」を付けて確定する（まだ出していない文字は捨てる）
-     * - まだ出ていなければ：質問と「・・・」の吹き出しを消し、お知らせを出して、質問を入力欄に戻す（打ち間違いをすぐ直せる）
+     * - 答えの文字が1つでも届いていたら：届いた文字を全部出してから「（ここで止めました）」を付けて確定する
+     *   （まだ出していない文字も捨てない。Dify が覚えている答えと、画面の答えをなるべくそろえるため）
+     * - 1つも届いていなければ：質問と「・・・」の吹き出しを消し、お知らせを出して、質問を入力欄に戻す（打ち間違いをすぐ直せる）。
+     *   会話の番号は答えの文字と一緒に届くので、このときは番号も進んでいない（次の質問に、消した質問の話が混ざらない）
      */
     const finishStopped = () => {
       clearInterval(typingTimer);
+      const rest = pending;
       pending = '';
-      if (shownAny) {
+      if (shownAny || rest) {
         setMessages((prev) => {
           const next = [...prev];
           const last = next[next.length - 1];
           if (last && last.role === 'bot' && last.streaming) {
             next[next.length - 1] = {
               role: 'bot',
-              content: `${last.content}\n\n${STOPPED_SUFFIX}`,
+              content: `${last.content}${rest}\n\n${STOPPED_SUFFIX}`,
               stopped: true,
             };
           }
@@ -352,6 +357,11 @@ export default function Home() {
       },
     };
     activeRef.current = handle;
+    // 送ってすぐは「止める」を灰色にしておき、少したってから押せるようにする（2回押しで止めないため）
+    setStopArmed(false);
+    const armTimer = setTimeout(() => {
+      if (activeRef.current === handle) setStopArmed(true);
+    }, STOP.TAP_GUARD_MS);
 
     try {
       const response = await fetch('/api/chat', {
@@ -532,6 +542,7 @@ export default function Home() {
     } finally {
       clearInterval(typingTimer);
       clearTimeout(drainTimer);
+      clearTimeout(armTimer);
       // 止めたあとに次の質問を送っていたら、そちらの状態は触らない
       if (activeRef.current === handle) {
         activeRef.current = null;
@@ -675,8 +686,9 @@ export default function Home() {
             <button
               type="button"
               onClick={stopAnswer}
+              disabled={!stopArmed}
               aria-label="止める"
-              className="flex h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-gray-800 px-3 text-sm font-bold text-white transition hover:bg-gray-700 active:scale-95 active:bg-red-600"
+              className="flex h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-gray-800 px-3 text-sm font-bold text-white transition disabled:cursor-not-allowed disabled:bg-gray-300 hover:not-disabled:bg-gray-700 active:not-disabled:scale-95 active:not-disabled:bg-red-600"
             >
               <Square className="size-4 fill-current" aria-hidden />
               止める
