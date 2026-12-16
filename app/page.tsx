@@ -186,23 +186,21 @@ export default function Home() {
       await navigator.share({ text });
       setSharedIndex(index);
     } catch (error) {
-      const name = error instanceof DOMException || error instanceof Error ? error.name : '';
-      // 共有の画面を開かせてもらえなかったとき（アプリの中のブラウザなど）は、
-      // 「コピーする」ボタンを出す。もう一度押してもらえば、その場でコピーできる
-      if (name === 'NotAllowedError' || name === 'TypeError') {
-        setToast({
-          text: SHARE_TEXT.SHARE_REFUSED,
-          isError: false,
-          action: {
-            label: 'コピーする',
-            onClick: () => {
-              setToast(null);
-              copy();
-            },
+      // 共有の画面で「キャンセル」したときは、何も出さない
+      if ((error as { name?: unknown } | null)?.name === 'AbortError') return;
+      // それ以外（アプリの中のブラウザで断られたなど、理由は何でも）は、「コピーする」ボタンを出す。
+      // もう一度押してもらえば、その場でコピーできる（iPhone は押した直後でないとコピーさせないため）
+      setToast({
+        text: SHARE_TEXT.SHARE_REFUSED,
+        isError: false,
+        action: {
+          label: 'コピーする',
+          onClick: () => {
+            setToast(null);
+            copy();
           },
-        });
-      }
-      // 「キャンセル」（AbortError）や、開いている間に押された（InvalidStateError）ときは、何も出さない
+        },
+      });
     }
   };
 
