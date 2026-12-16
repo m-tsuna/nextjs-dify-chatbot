@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Bot, Check, MessageSquarePlus, Send, Share2, Square } from 'lucide-react';
-import { CHAT_HISTORY, INPUT_LIMITS, SHARE, TYPING } from '@/lib/config';
+import { CHAT_HISTORY, INPUT_LIMITS, SHARE, STOP, TYPING } from '@/lib/config';
 import { buildShareText } from '@/lib/shareText';
 import { loadHistory, pickMessagesToSave, saveHistory } from '@/lib/chatHistory';
 import { rehypeAnswerText } from '@/lib/answerText';
@@ -70,6 +70,14 @@ const STOPPED_SUFFIX = '（ここで止めました）';
 /** 答えが出る前に止めたときに出すお知らせ */
 const STOPPED_BEFORE_ANSWER_TEXT = '答えが出る前に止めました（質問を入力欄に戻しました）';
 
+/** いま答えを待っている質問。「止める」で止めるための手がかり */
+type ActiveRequest = {
+  /** 送った時刻（すぐあとの「止める」は無視する） */
+  startedAt: number;
+  /** この質問の答えを止める */
+  stop: () => void;
+};
+
 /** 保存した会話の続きが Dify で使えなかったときに出す文 */
 const CONVERSATION_RESET_TEXT =
   '前の会話の続きは使えなくなったので、新しい会話で答えました';
@@ -85,12 +93,8 @@ export default function Home() {
   const [toast, setToast] = useState<Toast | null>(null);
   /** 送ったばかりの答えの番号（ボタンを少しのあいだ「送りました ✓」にする） */
   const [sharedIndex, setSharedIndex] = useState<number | null>(null);
-  /** いま届いている途中の通信を止めるスイッチ（AbortController）。答えを待っていないときは null */
-  const abortRef = useRef<AbortController | null>(null);
-  /** 「止める」が押されたら true（止めたことによる通信の中断を、エラーとして出さないため） */
-  const stopRequestedRef = useRef(false);
-  /** いま答えを作っている Dify の仕事の番号（task_id）。「止めて」と頼むときに使う */
-  const taskIdRef = useRef<string | null>(null);
+  /** いま答えを待っている質問（答えを待っていないときは null） */
+  const activeRef = useRef<ActiveRequest | null>(null);
   /**
    * 最後に「送る」を押した時刻。すぐあとに続けて押されたら無視する（二重に開かない）。
    * 「共有の画面を閉じるまで」にしないのは、iPhone では閉じ方によって閉じた知らせが来ず、
@@ -251,11 +255,30 @@ export default function Home() {
     // 新しく質問したら、「新しい会話」の取り消しはもうできない
     setUndo(null);
 
-    // 「止める」で通信を止められるように、スイッチを用意する
+    // --- 「止める」の準備（この質問だけの変数にする。止めたあとに次の質問を送っても混ざらない）---
+    // 通信を止めるスイッチ
     const controller = new AbortController();
-    abortRef.current = controller;
-    stopRequestedRef.current = false;
-    taskIdRef.current = null;
+    // 「止める」が押されたら true
+    let stopped = false;
+    // いま答えを作っている Dify の仕事の番号（送り直すと変わる）
+    let taskId: string | null = null;
+    // 「止めて」と頼んだ番号（同じ番号で2回頼まない）
+    const stopSentFor = new Set<string>();
+    // 止めたあと、裏で読むのを打ち切るタイマー
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Dify に「この番号の答えを作るのを止めて」と頼む（結果は待たない） */
+    const requestStop = (id: string) => {
+      if (stopSentFor.has(id)) return;
+      stopSentFor.add(id);
+      fetch('/api/chat/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task_id: id }),
+        keepalive: true, // すぐページを閉じても、この知らせは送りきる
+      }).catch(() => {
+        // 頼めなくても画面ではもう止まっているので、知らせない
+      });
+    };
 
     // 自分の吹き出しと、 bot の「待ち状態」の吹き出しを追加する
     setMessages((prev) => [
@@ -307,6 +330,29 @@ export default function Home() {
       setInput(query);
     };
 
+    /**
+     * 「止める」が押されたとき。
+     * 画面はすぐ止めて、次の質問を送れるようにする。通信は切らずに裏で読み続け、
+     * 仕事の番号（task_id）が届いたらその場で Dify に「止めて」と頼む
+     * （「・・・」の間や、混み合って送り直す間に止めても、Dify が答えを作り続けないように）
+     */
+    const handle: ActiveRequest = {
+      startedAt: Date.now(),
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        finishStopped();
+        if (taskId) requestStop(taskId);
+        if (activeRef.current === handle) {
+          activeRef.current = null;
+          setSending(false);
+        }
+        // 長くかかるときは、裏で読むのを打ち切る
+        drainTimer = setTimeout(() => controller.abort(), STOP.DRAIN_MS);
+      },
+    };
+    activeRef.current = handle;
+
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -337,8 +383,8 @@ export default function Home() {
         setTrialMode(true);
       }
 
-      // 保存していた会話の続きが使えなかったときは、答えの前に一言出す
-      if (response.headers.get('x-conversation-reset') === '1') {
+      // 保存していた会話の続きが使えなかったときは、答えの前に一言出す（止めたあとは出さない）
+      if (!stopped && response.headers.get('x-conversation-reset') === '1') {
         setMessages((prev) => [
           ...prev.slice(0, -1),
           { role: 'bot', content: CONVERSATION_RESET_TEXT, isNotice: true },
@@ -403,8 +449,14 @@ export default function Home() {
           }
 
           if (data.event === 'task') {
-            // 答えを作る仕事の番号。「止める」を押したら、この番号で Dify に「止めて」と頼む
-            if (data.task_id) taskIdRef.current = data.task_id;
+            // 答えを作る仕事の番号。止めたあとに届いたら、すぐ「止めて」と頼む
+            if (data.task_id) {
+              taskId = data.task_id;
+              if (stopped) requestStop(data.task_id);
+            }
+          } else if (stopped) {
+            // 止めたあとは、答えの文字・会話ID・エラーを画面に使わない（番号だけ見る）
+            continue;
           } else if (data.event === 'message') {
             // 届いた文字を吹き出しに足していく。会話IDも覚える
             if (data.conversation_id) {
@@ -436,15 +488,12 @@ export default function Home() {
       }
 
       // 届いた文字を全部出し終わるまで待ってから、吹き出しを確定させる（message_end の後）
-      while (pending && !stopRequestedRef.current) {
+      while (pending && !stopped) {
         await new Promise((resolve) => setTimeout(resolve, TYPING.INTERVAL_MS));
       }
       clearInterval(typingTimer);
-      // 答えを全部受け取ったあと、画面に出している途中で止められたとき
-      if (stopRequestedRef.current) {
-        finishStopped();
-        return;
-      }
+      // 止めたときの片付けは、押したときに済んでいる
+      if (stopped) return;
 
       // 最後まで読んでも待ち状態が残っている場合は、ここで解除する。
       // 答えが1文字も届いていなければ、通信エラーとして質問を入力欄に戻す
@@ -461,11 +510,8 @@ export default function Home() {
       });
       if (emptyAnswer) setInput(query);
     } catch (error) {
-      // 「止める」で通信を止めたときは、エラーにしないで片付ける
-      if (stopRequestedRef.current) {
-        finishStopped();
-        return;
-      }
+      // 止めたあとの通信の失敗・打ち切りは、エラーにしない（片付けは押したときに済んでいる）
+      if (stopped) return;
       // 失敗：待ち状態の吹き出しを、赤い文（エラー）に置き換える
       const text =
         error instanceof ShownError && error.message ? error.message : NETWORK_ERROR_TEXT;
@@ -485,34 +531,24 @@ export default function Home() {
       setInput(query);
     } finally {
       clearInterval(typingTimer);
-      abortRef.current = null;
-      setSending(false);
+      clearTimeout(drainTimer);
+      // 止めたあとに次の質問を送っていたら、そちらの状態は触らない
+      if (activeRef.current === handle) {
+        activeRef.current = null;
+        setSending(false);
+      }
     }
   };
 
   /**
-   * 「■ 止める」を押したとき。届いている途中の通信を止め、Dify にも「止めて」と頼む。
-   * 画面の通信を止めるだけだと、Dify と Gemini は答えを最後まで作り続けて無料枠を使うため。
+   * 「■ 止める」を押したとき。送った直後（STOP.TAP_GUARD_MS 以内）は、送信ボタンの2回押しとみなして無視する。
+   * 画面の片付けと Dify への「止めて」は、sendMessage の中の handle.stop が行う。
    */
   const stopAnswer = () => {
-    const controller = abortRef.current;
-    if (!controller || stopRequestedRef.current) return;
-    stopRequestedRef.current = true;
-    const taskId = taskIdRef.current;
-    // 画面の通信を止める（文字はその場で止まる。片付けは sendMessage の中で行う）
-    controller.abort();
-    if (taskId) {
-      // 結果は待たない（止まらなくても、画面ではもう止まっている）。
-      // keepalive：すぐページを閉じても、この知らせは送りきる
-      fetch('/api/chat/stop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task_id: taskId }),
-        keepalive: true,
-      }).catch(() => {
-        // 頼めなくても画面の動きは変わらないので、知らせない
-      });
-    }
+    const active = activeRef.current;
+    if (!active) return;
+    if (Date.now() - active.startedAt < STOP.TAP_GUARD_MS) return;
+    active.stop();
   };
 
   /**
