@@ -50,6 +50,19 @@ export const DIFY = {
   USER: 'web-owner',
 } as const;
 
+/**
+ * 会話を残す（スマホの localStorage に保存する）設定。
+ * 答えが出きるたびに、会話と会話のID（conversation_id）を保存し、読み直しても続きから使えるようにする。
+ */
+export const CHAT_HISTORY = {
+  /** 保存の名前（形を変えたら v2 にして、古い形を読まないようにする） */
+  STORAGE_KEY: 'chat_history_v1',
+  /** 残す吹き出しの数（新しいほうから。スマホの保存場所を使いすぎない） */
+  MAX_MESSAGES: 50,
+  /** 「新しい会話」を押したあと、「元に戻す」を出しておく時間（ミリ秒） */
+  UNDO_MS: 5_000,
+} as const;
+
 /** 環境変数の名前（値は .env.local と Vercel の管理画面にだけ置く） */
 export const ENV_DIFY_API_KEY = 'DIFY_API_KEY'; // Dify の鍵
 export const ENV_DIFY_CHAT_URL = 'DIFY_CHAT_URL'; // Dify の「質問を送る」API の URL を丸ごと変えるとき（…/v1/chat-messages まで。無ければ DIFY.CHAT_URL）

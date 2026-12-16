@@ -2,8 +2,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { Bot, Send } from 'lucide-react';
-import { INPUT_LIMITS, TYPING } from '@/lib/config';
+import { Bot, MessageSquarePlus, Send } from 'lucide-react';
+import { CHAT_HISTORY, INPUT_LIMITS, TYPING } from '@/lib/config';
+import { loadHistory, pickMessagesToSave, saveHistory } from '@/lib/chatHistory';
 import { rehypeAnswerText } from '@/lib/answerText';
 
 /** チャットの1件分のやりとり */
@@ -16,6 +17,14 @@ type ChatMessage = {
   streaming?: boolean;
   /** true のときは、赤い文（エラー）として出す */
   isError?: boolean;
+  /** true のときは、灰色の小さなお知らせとして出す（保存しない） */
+  isNotice?: boolean;
+};
+
+/** 「新しい会話」を押す前の会話（「元に戻す」で戻すために取っておく） */
+type UndoSnapshot = {
+  messages: ChatMessage[];
+  conversationId: string | null;
 };
 
 /** 通信エラーのときに画面に出す文 */
@@ -35,11 +44,20 @@ const LOGIN_REDIRECT_DELAY_MS = 2500;
 const GREETING =
   'こんにちは！ごみの分け方をお答えします。捨てたい物の名前を入れてください（ひらがなでもOK）。';
 
+/** あいさつの吹き出し（会話の先頭にいつも置く） */
+const GREETING_MESSAGE: ChatMessage = { role: 'bot', content: GREETING };
+
+/** 保存した会話の続きが Dify で使えなかったときに出す文 */
+const CONVERSATION_RESET_TEXT =
+  '前の会話の続きは使えなくなったので、新しい会話で答えました';
+
 export default function Home() {
   /** 会話の履歴 */
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    { role: 'bot', content: GREETING },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>([GREETING_MESSAGE]);
+  /** スマホに保存した会話を読み終えたら true（読む前に保存して、前の会話を消さないため） */
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  /** 「新しい会話」を押した直後だけ入る（「元に戻す」のため） */
+  const [undo, setUndo] = useState<UndoSnapshot | null>(null);
   /** 入力欄の中身 */
   const [input, setInput] = useState('');
   /** 答えを待っている間は true（送信ボタンを押せなくする） */
@@ -59,6 +77,45 @@ export default function Home() {
     trimmed.length >= INPUT_LIMITS.MIN_LENGTH &&
     trimmed.length <= INPUT_LIMITS.MAX_LENGTH;
 
+  // 開いたとき、スマホに保存した会話を読み出して続きから使えるようにする
+  useEffect(() => {
+    const saved = loadHistory();
+    if (saved) {
+      setMessages([GREETING_MESSAGE, ...saved.messages]);
+      conversationIdRef.current = saved.conversationId;
+    }
+    setHistoryLoaded(true);
+  }, []);
+
+  // 答えが出きるたびに（送っている途中は保存しない）、会話をスマホに保存する
+  useEffect(() => {
+    if (!historyLoaded || sending) return;
+    saveHistory(pickMessagesToSave(messages), conversationIdRef.current);
+  }, [messages, sending, historyLoaded]);
+
+  // 「元に戻す」は決めた時間だけ出して、消す
+  useEffect(() => {
+    if (!undo) return;
+    const timer = setTimeout(() => setUndo(null), CHAT_HISTORY.UNDO_MS);
+    return () => clearTimeout(timer);
+  }, [undo]);
+
+  /** 会話を消して、あいさつだけにする（しばらく「元に戻す」で戻せる） */
+  const startNewConversation = () => {
+    if (sending) return;
+    setUndo({ messages, conversationId: conversationIdRef.current });
+    conversationIdRef.current = null;
+    setMessages([GREETING_MESSAGE]);
+  };
+
+  /** 「新しい会話」を取り消して、前の会話に戻す */
+  const undoNewConversation = () => {
+    if (!undo) return;
+    conversationIdRef.current = undo.conversationId;
+    setMessages(undo.messages);
+    setUndo(null);
+  };
+
   // 新しい吹き出しが見えるように、常に一番下までスクロールする
   useEffect(() => {
     scrollBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -73,6 +130,8 @@ export default function Home() {
     const query = trimmed;
     setInput('');
     setSending(true);
+    // 新しく質問したら、「新しい会話」の取り消しはもうできない
+    setUndo(null);
 
     // 自分の吹き出しと、 bot の「待ち状態」の吹き出しを追加する
     setMessages((prev) => [
@@ -112,6 +171,15 @@ export default function Home() {
       // 最初の返事のヘッダーで、お試しモードかどうかを調べる
       if (response.headers.get('x-chat-mode') === 'trial') {
         setTrialMode(true);
+      }
+
+      // 保存していた会話の続きが使えなかったときは、答えの前に一言出す
+      if (response.headers.get('x-conversation-reset') === '1') {
+        setMessages((prev) => [
+          ...prev.slice(0, -1),
+          { role: 'bot', content: CONVERSATION_RESET_TEXT, isNotice: true },
+          ...prev.slice(-1),
+        ]);
       }
 
       // SSE（1行ずつ "data: {JSON}" が届く形）を読む
@@ -257,10 +325,24 @@ export default function Home() {
     <div className="flex h-dvh flex-col bg-gray-100">
       {/* 上に固定のヘッダー */}
       <header className="shrink-0 border-b bg-white px-4 py-3 shadow-sm">
-        <h1 className="flex items-center gap-2 text-lg font-bold">
-          <Bot className="size-5 text-emerald-600" aria-hidden />
-          ゴミ分別ボット
-        </h1>
+        <div className="flex min-h-11 items-center justify-between gap-2">
+          <h1 className="flex items-center gap-2 text-lg font-bold">
+            <Bot className="size-5 text-emerald-600" aria-hidden />
+            ゴミ分別ボット
+          </h1>
+          {/* 会話があるときだけ出す（あいさつだけのときは使わないので出さない） */}
+          {messages.length > 1 && (
+            <button
+              type="button"
+              onClick={startNewConversation}
+              disabled={sending}
+              className="flex min-h-11 items-center gap-1 rounded-full border border-gray-300 px-3 text-sm text-gray-700 transition disabled:cursor-not-allowed disabled:opacity-40 hover:not-disabled:bg-gray-50 active:not-disabled:scale-95 active:not-disabled:bg-gray-100"
+            >
+              <MessageSquarePlus className="size-4" aria-hidden />
+              新しい会話
+            </button>
+          )}
+        </div>
         {/* お試しモードの帯（API の返事の mode が trial のときだけ出す） */}
         {trialMode && (
           <p className="mt-2 rounded-full bg-emerald-50 px-3 py-1 text-xs text-emerald-700">
@@ -273,7 +355,11 @@ export default function Home() {
       <main className="flex-1 overflow-y-auto px-4 py-4">
         <div className="mx-auto flex max-w-md flex-col gap-3">
           {messages.map((msg, i) =>
-            msg.role === 'bot' ? (
+            msg.isNotice ? (
+              <p key={i} className="text-center text-xs text-gray-500">
+                {msg.content}
+              </p>
+            ) : msg.role === 'bot' ? (
               <BotMessage key={i} message={msg} />
             ) : (
               <UserMessage key={i} message={msg} />
@@ -286,6 +372,22 @@ export default function Home() {
 
       {/* 下に固定の入力欄 */}
       <footer className="shrink-0 border-t bg-white px-3 py-2">
+        {/* 「新しい会話」を押した直後だけ出す */}
+        {undo && (
+          <div
+            role="status"
+            className="mx-auto mb-2 flex max-w-md items-center justify-between rounded-xl bg-gray-800 px-4 py-2 text-sm text-white"
+          >
+            <span>会話を消しました</span>
+            <button
+              type="button"
+              onClick={undoNewConversation}
+              className="min-h-11 px-2 font-bold text-emerald-300 active:scale-95"
+            >
+              元に戻す
+            </button>
+          </div>
+        )}
         <div className="mx-auto flex max-w-md items-end gap-2">
           <textarea
             value={input}

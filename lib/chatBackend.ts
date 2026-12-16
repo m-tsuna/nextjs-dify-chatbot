@@ -27,7 +27,13 @@ export const ERROR_TEXT = {
 
 /** streamAnswer の結果。成功なら流す中身、失敗なら画面に出す文と HTTP の番号 */
 export type ChatResult =
-  | { ok: true; mode: 'dify' | 'trial'; stream: ReadableStream<Uint8Array> }
+  | {
+      ok: true;
+      mode: 'dify' | 'trial';
+      stream: ReadableStream<Uint8Array>;
+      /** true のときは、送られてきた会話IDが Dify で使えなかったので、新しい会話で答えた */
+      conversationReset: boolean;
+    }
   | { ok: false; status: number; message: string };
 
 /** ランダムな文字列を作る（お試しモードの会話のIDの一部に使う） */
@@ -66,7 +72,7 @@ export async function streamAnswer(
     if (process.env.NODE_ENV === 'production') {
       return { ok: false, status: 500, message: missingMessage(ENV_DIFY_API_KEY) };
     }
-    return { ok: true, mode: 'trial', stream: trialStream(conversationId) };
+    return { ok: true, mode: 'trial', stream: trialStream(conversationId), conversationReset: false };
   }
   // お試しモードのID（trial-…）は Dify には無いので、新しい会話として送る
   const difyConversationId =
@@ -240,9 +246,12 @@ async function difyStream(
 
   // --- つなぐ（返事が始まる前のエラーは、ここで送り直すか決める）---
   let opened = await openDify(query, conversationId, apiKey);
-  // 会話のIDが Dify に無い（古い・消えた）ときは、新しい会話として送る
+  // 会話のIDが Dify に無い（古い・消えた）ときは、新しい会話として送る。
+  // 画面には「前の会話の続きは使えなくなった」と知らせる（保存した会話を読み直したあとに起きる）
+  let conversationReset = false;
   if (!opened.ok && opened.status === 404 && conversationId) {
     conversationId = null;
+    conversationReset = true;
     opened = await openDify(query, null, apiKey);
   }
   while (!opened.ok && isRetryable(opened.status, opened.code) && canRetry()) {
@@ -325,7 +334,7 @@ async function difyStream(
     },
   });
 
-  return { ok: true, mode: 'dify', stream };
+  return { ok: true, mode: 'dify', stream, conversationReset };
 }
 
 /**
