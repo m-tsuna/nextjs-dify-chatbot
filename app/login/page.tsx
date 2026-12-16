@@ -1,7 +1,8 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Bot } from 'lucide-react';
+import { CHAT_HISTORY } from '@/lib/config';
 
 /** 通信できないときに出す文 */
 const NETWORK_ERROR_TEXT =
@@ -13,6 +14,16 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // ログイン画面に来た＝ログインしていない（切れた）ので、スマホに残した会話を消す。
+  // ログインしていない人に、前の会話を見せないため
+  useEffect(() => {
+    try {
+      localStorage.removeItem(CHAT_HISTORY.STORAGE_KEY);
+    } catch {
+      // 保存場所が使えないブラウザでは、もともと何も残っていない
+    }
+  }, []);
 
   const submit = async () => {
     if (!password || submitting) return;

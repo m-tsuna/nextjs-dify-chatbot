@@ -71,6 +71,8 @@ export async function POST(request: NextRequest) {
       Connection: 'keep-alive',
       // dify か trial（お試しモード）か。trial のときだけ画面に小さな帯を出す
       'x-chat-mode': result.mode,
+      // 1 のときは、前の会話の続きが使えなかったので新しい会話で答えた（画面に一言出す）
+      'x-conversation-reset': result.conversationReset ? '1' : '0',
     },
   });
 }
