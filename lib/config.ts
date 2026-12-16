@@ -63,6 +63,16 @@ export const CHAT_HISTORY = {
   UNDO_MS: 5_000,
 } as const;
 
+/** 答えを家族に送る（共有の画面・コピー）設定 */
+export const SHARE = {
+  /** 「コピーしました」などのお知らせを出しておく時間（ミリ秒） */
+  TOAST_MS: 2_500,
+  /** 送れなかったときのお知らせを出しておく時間（ミリ秒。読めるように長め） */
+  ERROR_TOAST_MS: 5_000,
+  /** 送ったあと、ボタンを「送りました ✓」にしておく時間（ミリ秒） */
+  DONE_MS: 2_000,
+} as const;
+
 /** 環境変数の名前（値は .env.local と Vercel の管理画面にだけ置く） */
 export const ENV_DIFY_API_KEY = 'DIFY_API_KEY'; // Dify の鍵
 export const ENV_DIFY_CHAT_URL = 'DIFY_CHAT_URL'; // Dify の「質問を送る」API の URL を丸ごと変えるとき（…/v1/chat-messages まで。無ければ DIFY.CHAT_URL）
